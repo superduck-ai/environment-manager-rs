@@ -58,6 +58,7 @@ struct Runner {
     directory: PathBuf,
     drain_grace: Duration,
     abort_budget: Duration,
+    flusher: super::rclone_flush::RcloneFlusher,
 }
 
 /// 创建领取客户端与本地 ledger 目录，并运行领取循环直到排空信号结束。
@@ -86,6 +87,7 @@ pub(super) async fn run(
         directory,
         drain_grace: DRAIN_GRACE,
         abort_budget: ABORT_BUDGET,
+        flusher: super::rclone_flush::RcloneFlusher::from_env(),
     });
     runner.claim_loop(draining).await
 }
@@ -345,6 +347,21 @@ impl Runner {
                 }
             }
         };
+        if !signals.halt.is_cancelled() {
+            let flush = self
+                .flusher
+                .flush_for_call(&call.tool, &call.input, &signals.halt);
+            tokio::pin!(flush);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = &mut flush => break,
+                    () = &mut heartbeat, if !heartbeat_done => {
+                        heartbeat_done = true;
+                    }
+                }
+            }
+        }
         let status = if interruption.is_some() {
             "interrupted"
         } else if result.is_error {
@@ -524,6 +541,7 @@ mod tests {
             directory: directory.path().join("ledger"),
             drain_grace: DRAIN_GRACE,
             abort_budget: ABORT_BUDGET,
+            flusher: super::super::rclone_flush::RcloneFlusher::disabled(),
         };
         tokio::fs::create_dir_all(&runner.directory).await.unwrap();
         runner.execute(call, &Signals::default()).await.unwrap();
@@ -582,6 +600,7 @@ mod tests {
             directory: directory.path().join("ledger"),
             drain_grace: DRAIN_GRACE,
             abort_budget: ABORT_BUDGET,
+            flusher: super::super::rclone_flush::RcloneFlusher::disabled(),
         });
         tokio::fs::create_dir_all(&runner.directory).await.unwrap();
         let cancellation = CancellationToken::new();
@@ -639,6 +658,7 @@ mod tests {
             directory: directory.path().join("ledger"),
             drain_grace: DRAIN_GRACE,
             abort_budget: ABORT_BUDGET,
+            flusher: super::super::rclone_flush::RcloneFlusher::disabled(),
         };
         tokio::fs::create_dir_all(&runner.directory).await.unwrap();
         runner
@@ -684,6 +704,7 @@ mod tests {
             directory: directory.join("ledger"),
             drain_grace: Duration::from_millis(100),
             abort_budget: Duration::from_millis(100),
+            flusher: super::super::rclone_flush::RcloneFlusher::disabled(),
         });
         tokio::fs::create_dir_all(&runner.directory).await.unwrap();
         let completion = Completion {
@@ -816,6 +837,7 @@ mod tests {
             directory: directory.join("ledger"),
             drain_grace: Duration::from_millis(300),
             abort_budget: Duration::from_secs(2),
+            flusher: super::super::rclone_flush::RcloneFlusher::disabled(),
         });
         tokio::fs::create_dir_all(&runner.directory).await.unwrap();
         runner
