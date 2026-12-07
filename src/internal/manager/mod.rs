@@ -6,6 +6,7 @@
 #[allow(clippy::module_inception)]
 mod manager;
 mod mcp;
+mod rclone_flush;
 mod runtime_tool_calls;
 mod tool_calls;
 mod tunnel_register;
