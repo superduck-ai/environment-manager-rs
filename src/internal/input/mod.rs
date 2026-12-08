@@ -8,7 +8,10 @@ pub mod types;
 pub mod v0_parser;
 pub mod v1_parser;
 
-pub use secret::{SecretError, decode_work_secret, parse_v1_work_response};
+pub use secret::{
+    SecretError, SelfHostedWorkSecret, decode_self_hosted_work_secret, decode_work_secret,
+    parse_v1_work_response,
+};
 pub use types::{
     EnvironmentConfigResponse, InputParser, NoSessionContextProvider, Outcomes, ParsedContext,
     SessionContext, SessionContextProvider, SessionContextRequest, V0Parser, V1Parser, V1WorkData,

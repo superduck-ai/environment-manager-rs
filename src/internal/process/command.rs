@@ -2,7 +2,6 @@
 
 use std::{future::pending, io, process::ExitStatus, process::Stdio, time::Duration};
 
-use nix::{fcntl::OFlag, unistd::pipe2};
 use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -117,7 +116,7 @@ pub(crate) async fn run_command(
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
         }
         CaptureMode::Combined => {
-            let (read_end, write_end) = pipe2(OFlag::O_CLOEXEC).map_err(|error| {
+            let (read_end, write_end) = crate::internal::util::cloexec_pipe().map_err(|error| {
                 failure(
                     CommandFailureKind::Pipe(io::Error::from(error)),
                     started,

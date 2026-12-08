@@ -18,6 +18,7 @@ use thiserror::Error;
 
 use super::escape_path_segment;
 
+#[cfg(not(target_os = "macos"))]
 const CONTAINER_LOCK_PATH: &str = "/tmp/environment-manager-container.lock";
 
 /// 获取文件锁时可能发生的错误。
@@ -220,7 +221,7 @@ impl Drop for FileLockGuard {
 /// 锁路径固定为 使用的 `/tmp/environment-manager-container.lock`，
 /// 用于阻止同一容器同时运行多个 orchestrator/session。
 pub fn acquire_container_lock() -> Result<FileLockGuard, LockError> {
-    let path = PathBuf::from(CONTAINER_LOCK_PATH);
+    let path = resolve_container_lock_path();
     let file = acquire_path(path.clone()).map_err(|error| match error {
         AcquirePathError::Open { path, source } => LockError::ContainerOpen { path, source },
         AcquirePathError::AlreadyHeld { path } => {
@@ -229,13 +230,38 @@ pub fn acquire_container_lock() -> Result<FileLockGuard, LockError> {
         }
         AcquirePathError::Acquire { path, source } => LockError::ContainerAcquire { path, source },
     })?;
-    tracing::info!("pid" = ?(std::process::id()), "lockfile_path" = ?(CONTAINER_LOCK_PATH), "{}", "Acquired container-level lock");
+    tracing::info!("pid" = ?(std::process::id()), "lockfile_path" = ?(path.display().to_string()), "{}", "Acquired container-level lock");
     Ok(FileLockGuard {
         file: Some(file),
         path,
 
         scope: LockScope::Container,
     })
+}
+
+/// 按 `OMA_LOCK_DIR` 与操作系统权限模型解析容器锁文件路径。
+fn resolve_container_lock_path() -> PathBuf {
+    if let Some(dir) = std::env::var_os("OMA_LOCK_DIR").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&path);
+        return path.join("environment-manager-container.lock");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::temp_dir().join(format!(
+            "environment-manager-container-{}.lock",
+            nix::unistd::geteuid().as_raw()
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let uid = nix::unistd::geteuid().as_raw();
+        if uid == 0 {
+            PathBuf::from(CONTAINER_LOCK_PATH)
+        } else {
+            std::env::temp_dir().join(format!("environment-manager-container-{uid}.lock"))
+        }
+    }
 }
 
 /// 获取某个 session 的非阻塞排他锁。

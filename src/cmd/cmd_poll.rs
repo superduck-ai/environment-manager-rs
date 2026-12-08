@@ -53,6 +53,8 @@ pub struct PollArgs {
     pub reclaim_older_than_ms: i64,
     /// 日志级别。
     pub log_level: LogLevel,
+    /// 自定义 CA 证书 bundle 路径。
+    pub ca_bundle: Option<PathBuf>,
 }
 
 /// 构造 `poll` 子命令及全部 flag。
@@ -68,6 +70,7 @@ pub(crate) fn add_poll_command() -> Command {
         .arg(Arg::new("service-key-file").long("service-key-file").help("Path to file containing the environment service key. If not set, falls back to ENVIRONMENT_SERVICE_KEY environment variable").value_parser(value_parser!(PathBuf)))
         .arg(Arg::new("reclaim-older-than-ms").long("reclaim-older-than-ms").default_value("0").help("Reclaim unacknowledged work items older than this many milliseconds (0 = use API default of 5000ms)").allow_hyphen_values(true).value_parser(value_parser!(i64)))
         .arg(Arg::new("log-level").long("log-level").default_value("info").help("Log level (debug, info, warn, error)").value_parser(ValueParser::new(parse_log_level)))
+        .arg(Arg::new("ca-bundle").long("ca-bundle").help("Path to custom PEM CA certificate bundle").value_parser(value_parser!(PathBuf)))
 }
 
 /// 将 Clap matches 转换为运行时独立的 poll 参数。
@@ -87,6 +90,7 @@ pub(crate) fn from_matches(matches: &ArgMatches) -> Result<PollArgs, CliError> {
         log_level: *matches
             .get_one::<LogLevel>("log-level")
             .expect("defaulted log level"),
+        ca_bundle: matches.get_one::<PathBuf>("ca-bundle").cloned(),
     })
 }
 
@@ -117,6 +121,11 @@ pub async fn run_poll(
     output: &mut dyn Write,
 ) -> Result<(), String> {
     crate::internal::logger::initialize(tracing_level(arguments.log_level));
+    if let Some(ca_bundle) = &arguments.ca_bundle {
+        crate::internal::api::build_reqwest_client(None, None, Some(ca_bundle))?;
+        // SAFETY: poll 仅在单次启动阶段写入 OMA_CA_BUNDLE，尚未创建并发读取任务。
+        unsafe { std::env::set_var("OMA_CA_BUNDLE", ca_bundle) };
+    }
     let service_key = if let Some(path) = &arguments.service_key_file {
         let bytes = std::fs::read(path).map_err(|error| {
             format!(

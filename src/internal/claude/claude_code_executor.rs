@@ -30,8 +30,8 @@ use std::{
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use nix::{
-    fcntl::{FcntlArg, OFlag, fcntl},
-    unistd::{close, pipe2},
+    fcntl::{FcntlArg, fcntl},
+    unistd::close,
 };
 use tokio::{
     fs::{File, OpenOptions},
@@ -233,9 +233,7 @@ pub(super) fn add_token_via_file_descriptor(
     token_name: &str,
     descriptors: &mut Vec<TokenDescriptor>,
 ) -> Result<i32, ClaudeError> {
-    // 在 Linux 上的 Linux pipe2 原子调用 pipe2(O_CLOEXEC)。这里不能先 pipe 再
-    // fcntl，否则并发线程恰好 spawn 时可能把敏感 token FD 泄漏给无关子进程。
-    let (read_end, write_end) = pipe2(OFlag::O_CLOEXEC).map_err(|error| {
+    let (read_end, write_end) = crate::internal::util::cloexec_pipe().map_err(|error| {
         ClaudeError::message(format!("failed to create pipe for {token_name}: {error}"))
     })?;
     let mut writer = std::fs::File::from(write_end);

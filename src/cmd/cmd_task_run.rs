@@ -354,6 +354,18 @@ pub struct TaskRunArgs {
     pub skip_git_config: bool,
     /// 可选 Claude CLI 或 wrapper 路径。
     pub claude_path: Option<PathBuf>,
+    /// 自托管 API 基地址。
+    pub api_url: Option<String>,
+    /// 自定义 CA 证书 bundle 路径。
+    pub ca_bundle: Option<PathBuf>,
+    /// 环境 service key 文件路径。
+    pub service_key_file: Option<PathBuf>,
+    /// 额外允许访问的沙箱目录。
+    pub allow_dirs: Vec<String>,
+    /// 自托管工具执行沙箱模式。
+    pub sandbox_backend: super::orchestrator::SandboxBackend,
+    /// 自托管会话 end_turn 后的最大空闲退出时间。
+    pub max_idle: Duration,
 }
 
 /// 构造 `task-run` 子命令及全部 flag。
@@ -378,6 +390,12 @@ pub(crate) fn add_task_run_command() -> Command {
         .arg(Arg::new("working-directory").long("working-directory").default_value_os(get_default_working_directory().into_os_string()).help("Default working directory for the session (used when session context doesn't specify cwd)").value_parser(value_parser!(PathBuf)))
         .arg(flag_arg("skip-git-config", "Skip git configuration setup (use container's existing .gitconfig)"))
         .arg(Arg::new("claude-path").long("claude-path").help("Path to the Claude CLI executable or a wrapper binary. When specified, this executable runs instead of the default 'claude' command. Wrapper binaries must forward all arguments and connect stdin/stdout directly to Claude Code.").value_parser(value_parser!(PathBuf)))
+        .arg(Arg::new("api-url").long("api-url").help("API base URL for self-hosted session execution"))
+        .arg(Arg::new("ca-bundle").long("ca-bundle").help("Path to custom PEM CA bundle").value_parser(value_parser!(PathBuf)))
+        .arg(Arg::new("service-key-file").long("service-key-file").help("Path to file containing the environment service key").value_parser(value_parser!(PathBuf)))
+        .arg(Arg::new("allow-dir").long("allow-dir").action(clap::ArgAction::Append).help("Additional allowed sandbox directory in path[:ro|:rw] format"))
+        .arg(Arg::new("sandbox-backend").long("sandbox-backend").default_value("sandbox-runtime").help("Sandbox backend for self-hosted tool execution: none, sandbox-runtime").value_parser(value_parser!(super::orchestrator::SandboxBackend)))
+        .arg(Arg::new("max-idle").long("max-idle").default_value("60s").help("Max idle duration after end_turn before stopping self-hosted session").value_parser(ValueParser::new(super::utils::parse_duration)))
 }
 
 /// 将 Clap matches 转换为 task-run 参数。
@@ -421,6 +439,19 @@ pub(crate) fn from_matches(matches: &ArgMatches) -> Result<TaskRunArgs, CliError
             .clone(),
         skip_git_config,
         claude_path: matches.get_one::<PathBuf>("claude-path").cloned(),
+        api_url: optional_string(matches, "api-url"),
+        ca_bundle: matches.get_one::<PathBuf>("ca-bundle").cloned(),
+        service_key_file: matches.get_one::<PathBuf>("service-key-file").cloned(),
+        allow_dirs: matches
+            .get_many::<String>("allow-dir")
+            .map(|values| values.cloned().collect())
+            .unwrap_or_default(),
+        sandbox_backend: *matches
+            .get_one::<super::orchestrator::SandboxBackend>("sandbox-backend")
+            .expect("defaulted sandbox-backend"),
+        max_idle: *matches
+            .get_one::<Duration>("max-idle")
+            .expect("defaulted max-idle"),
     })
 }
 
@@ -472,38 +503,107 @@ impl ManagerApiClient for StdinConfigClient {
     }
 }
 
-/// 无条件读取 stdin 到 EOF 后按 v0/v1 解析。
-///
-/// # 副作用
-/// 阻塞读取进程 stdin。读取放入 blocking pool，避免管道长时间未关闭时占用 Tokio
-/// worker；解析中的 V1 session-context 请求仍在异步运行时执行。
-async fn load_context_from_stdin(
-    cancellation: &CancellationToken,
-    session_id: &str,
-    input_format: InputFormat,
-    working_directory: &std::path::Path,
-) -> Result<TaskContext, RuntimeError> {
-    let started = Instant::now();
-    tracing::info!("input_format" = ?(input_format.to_string()), "{}", "Starting to read and parse stdin");
-    let data = tokio::task::spawn_blocking(|| {
+/// 异步读取标准输入中的全部字节，用于解析 V1 work envelope。
+async fn read_stdin_bytes() -> Result<Vec<u8>, RuntimeError> {
+    tokio::task::spawn_blocking(|| {
         let mut data = Vec::new();
         std::io::stdin().lock().read_to_end(&mut data).map(|_| data)
     })
     .await
     .map_err(|error| RuntimeError::message(format!("failed to read from stdin: {error}")))?
-    .map_err(|error| RuntimeError::message(format!("failed to read from stdin: {error}")))?;
-    tracing::info!("size_bytes" = ?(data.len()), "read_duration_ms" = ?(duration_milliseconds(started)), "{}", "Read stdin data");
+    .map_err(|error| RuntimeError::message(format!("failed to read from stdin: {error}")))
+}
 
-    let context = load_context_from_bytes(
-        cancellation,
+/// 运行 OMA `self_hosted` 模式的单次会话任务执行环。
+async fn run_self_hosted_task_run(
+    arguments: &TaskRunArgs,
+    work: crate::internal::input::V1WorkResponse,
+    secret: crate::internal::input::SelfHostedWorkSecret,
+) -> Result<(), RuntimeError> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let api_base_url = arguments
+        .api_url
+        .clone()
+        .or_else(|| {
+            std::env::var("ANTHROPIC_BASE_URL")
+                .ok()
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_else(|| "https://api.anthropic.com".to_owned());
+    let service_key = load_task_run_service_key(arguments.service_key_file.as_deref())
+        .map_err(RuntimeError::message)?;
+    let environment_id = if work.environment_id.is_empty() {
+        arguments.environment_id.clone().unwrap_or_default()
+    } else {
+        work.environment_id.clone()
+    };
+    let session_id = if work.get_session_id().is_empty() {
+        arguments.session_id.clone()
+    } else {
+        work.get_session_id().to_owned()
+    };
+    let config = crate::internal::self_hosted::SelfHostedRunnerConfig {
+        api_base_url,
+        environment_id,
+        work_id: work.id,
         session_id,
-        input_format,
-        working_directory,
-        &data,
-    )
-    .await?;
-    tracing::info!("input_format" = ?(input_format.to_string()), "total_parse_duration_ms" = ?(duration_milliseconds(started)), "{}", "Completed parsing stdin context");
-    Ok(context)
+        service_key,
+        sessions_token: secret.sessions_token,
+        working_dir: arguments.working_directory.clone(),
+        allow_dirs: arguments.allow_dirs.clone(),
+        sandbox_enabled: arguments.sandbox_backend
+            == super::orchestrator::SandboxBackend::SandboxRuntime,
+        ca_bundle: arguments.ca_bundle.clone(),
+        max_idle: arguments.max_idle,
+        heartbeat_interval: Duration::from_secs(15),
+        heartbeat_ttl_seconds: 60,
+        ledger_dir: None,
+    };
+
+    let cancellation = CancellationToken::new();
+    let mut sigint = signal(SignalKind::interrupt())
+        .map_err(|error| RuntimeError::message(format!("failed to register SIGINT: {error}")))?;
+    let mut sigterm = signal(SignalKind::terminate())
+        .map_err(|error| RuntimeError::message(format!("failed to register SIGTERM: {error}")))?;
+    let mut run_future = Box::pin(crate::internal::self_hosted::run_self_hosted_work(
+        config,
+        cancellation.clone(),
+    ));
+    tokio::select! {
+        result = &mut run_future => result.map_err(RuntimeError::message),
+        _ = sigint.recv() => {
+            log_task_run_shutdown_signal("interrupt");
+            cancellation.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(10), &mut run_future).await;
+            Ok(())
+        }
+        _ = sigterm.recv() => {
+            log_task_run_shutdown_signal("terminated");
+            cancellation.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(10), &mut run_future).await;
+            Ok(())
+        }
+    }
+}
+
+/// 从显式密钥文件或 `ENVIRONMENT_SERVICE_KEY` 加载环境服务密钥。
+fn load_task_run_service_key(service_key_file: Option<&std::path::Path>) -> Result<String, String> {
+    if let Some(path) = service_key_file {
+        let bytes = std::fs::read(path).map_err(|error| {
+            format!(
+                "failed to read service key file {:?}: {error}",
+                path.display()
+            )
+        })?;
+        let key = String::from_utf8_lossy(&bytes).trim().to_owned();
+        if !key.is_empty() {
+            return Ok(key);
+        }
+    }
+    Ok(std::env::var("ENVIRONMENT_SERVICE_KEY")
+        .or_else(|_| std::env::var("ANTHROPIC_ENVIRONMENT_KEY"))
+        .unwrap_or_default())
 }
 
 /// 解析调用方提供的完整 stdin 字节，供运行时和无全局 stdin 的测试共用。
@@ -840,11 +940,22 @@ pub async fn run_task_run(arguments: &TaskRunArgs) -> Result<(), RuntimeError> {
     let session_mode = config_session_mode(arguments.session_mode);
 
     let context_load_started = Instant::now();
-    let mut task_context = load_context_from_stdin(
+    let stdin_bytes = read_stdin_bytes()
+        .await
+        .map_err(|error| error.context(b"failed to load context from stdin: "))?;
+    if arguments.input_format == InputFormat::V1
+        && let Ok(work) = crate::internal::input::parse_v1_work_response(&stdin_bytes)
+        && let Some(self_hosted_secret) =
+            crate::internal::input::decode_self_hosted_work_secret(&work.secret)
+    {
+        return run_self_hosted_task_run(arguments, work, self_hosted_secret).await;
+    }
+    let mut task_context = load_context_from_bytes(
         &CancellationToken::new(),
         &arguments.session_id,
         arguments.input_format,
         &arguments.working_directory,
+        &stdin_bytes,
     )
     .await
     .map_err(|error| error.context(b"failed to load context from stdin: "))?;

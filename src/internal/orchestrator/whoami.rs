@@ -26,12 +26,19 @@ pub fn new_whoami_client(
     if !api_base_url.starts_with("http://") && !api_base_url.starts_with("https://") {
         api_base_url = format!("https://{api_base_url}");
     }
+    let http_client = crate::internal::api::build_reqwest_client(
+        None,
+        Some(Duration::from_secs(30)),
+        None,
+    )
+    .unwrap_or_else(|error| {
+        tracing::warn!(error = %error, "failed to configure custom CA for whoami; falling back to default client");
+        reqwest::Client::new()
+    });
     WhoamiClient {
         api_base_url: api_base_url.trim_end_matches('/').to_owned(),
         auth_token: auth_token.into(),
-        http_client: reqwest::Client::builder()
-            .build()
-            .expect("Whoami HTTP client configuration is valid"),
+        http_client,
     }
 }
 

@@ -5,6 +5,8 @@
 
 mod config;
 mod install;
+pub mod native;
+pub mod path_guard;
 mod runtime;
 mod types;
 
@@ -12,6 +14,13 @@ pub use config::{
     ConfigError, cleanup_config_file, load_and_validate_config, validate_config, write_config_file,
 };
 pub use install::{SandboxInstallError, install_sandbox_runtime};
+pub use native::{
+    NativeSandboxGuard, NativeSandboxPolicy, native_sandbox_available, render_seatbelt_profile,
+    wrap_with_native_sandbox,
+};
+pub use path_guard::{
+    AccessMode, AllowedDir, PathGuard, default_deny_read_paths, parse_allow_dir_spec,
+};
 pub use runtime::{SandboxRuntimeError, default_config, new_sandbox_runtime_with_config};
 pub use types::{FilesystemConfig, NetworkConfig, SandboxRuntime, SrtConfig};
 
