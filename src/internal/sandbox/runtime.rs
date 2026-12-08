@@ -213,7 +213,6 @@ pub fn default_config() -> SrtConfig {
             allow_write: vec![
                 "/tmp".to_owned(),
                 "/tmp/claude".to_owned(),
-                "~".to_owned(),
                 "/workspace".to_owned(),
             ],
             deny_write: None,

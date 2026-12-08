@@ -686,6 +686,7 @@ async fn poll_command_reports_service_key_and_identity_errors() {
             service_key_file: Some(empty_key),
             reclaim_older_than_ms: 0,
             log_level: LogLevel::Info,
+            ca_bundle: None,
         },
         &CancellationToken::new(),
         &mut output,
@@ -973,6 +974,7 @@ fn poll_arguments(server: &MockServer, service_key_file: PathBuf) -> PollArgs {
         service_key_file: Some(service_key_file),
         reclaim_older_than_ms: 0,
         log_level: LogLevel::Info,
+        ca_bundle: None,
     }
 }
 

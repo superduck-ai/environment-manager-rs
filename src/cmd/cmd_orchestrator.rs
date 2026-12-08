@@ -25,7 +25,9 @@ use crate::internal::orchestrator::{
     new_whoami_client,
 };
 use crate::internal::process::CaptureMode;
-use crate::internal::sandbox::{install_sandbox_runtime, new_sandbox_runtime_with_config};
+use crate::internal::sandbox::{
+    install_sandbox_runtime, native_sandbox_available, new_sandbox_runtime_with_config,
+};
 use crate::internal::util::acquire_container_lock;
 
 const LONG_ABOUT: &str = r#"The orchestrator command polls the API for session tasks and handing off work to be executed.
@@ -142,6 +144,14 @@ pub struct OrchestratorArgs {
     pub skip_git_config: bool,
     /// 是否跳过容器级互斥锁。
     pub skip_container_lock: bool,
+    /// 自定义 CA 证书 bundle 路径（用于企业代理或私有 TLS 根证书）。
+    pub ca_bundle: Option<PathBuf>,
+    /// 沙箱工作目录（未提供时默认当前工作目录）。
+    pub working_directory: Option<PathBuf>,
+    /// 额外允许访问的目录列表（格式 `path[:ro|:rw]`）。
+    pub allow_dirs: Vec<String>,
+    /// 自托管会话 `end_turn` 后空闲多久退出回轮询。
+    pub max_idle: Duration,
 }
 
 /// 构造 `orchestrator` 子命令及全部 flag。
@@ -170,6 +180,10 @@ pub(crate) fn command() -> Command {
         .arg(optional_path_arg("service-key-file", "Path to file containing the environment service key. If not set, falls back to ENVIRONMENT_SERVICE_KEY environment variable"))
         .arg(flag_arg("skip-git-config", "Skip git configuration setup (use container's existing .gitconfig)"))
         .arg(flag_arg("skip-container-lock", "Skip container-level lock (WARNING: allows multiple sessions per container, use only for development/testing)"))
+        .arg(optional_path_arg("ca-bundle", "Path to custom PEM CA certificate bundle for corporate proxies or private TLS roots"))
+        .arg(optional_path_arg("working-directory", "Default working directory for sandboxed task execution (defaults to current working directory)"))
+        .arg(Arg::new("allow-dir").long("allow-dir").action(clap::ArgAction::Append).help("Additional allowed sandbox directory in path[:ro|:rw] format (repeatable)"))
+        .arg(duration_arg("max-idle", "60s", "Stop self-hosted session runner this long after end_turn idle (0 = exit immediately after end_turn)"))
 }
 
 /// 返回已注册全部 flag 的子命令。
@@ -202,6 +216,13 @@ pub(crate) fn from_matches(matches: &ArgMatches) -> Result<OrchestratorArgs, Cli
         service_key_file: matches.get_one::<PathBuf>("service-key-file").cloned(),
         skip_git_config: bool_value(matches, "skip-git-config"),
         skip_container_lock: bool_value(matches, "skip-container-lock"),
+        ca_bundle: matches.get_one::<PathBuf>("ca-bundle").cloned(),
+        working_directory: matches.get_one::<PathBuf>("working-directory").cloned(),
+        allow_dirs: matches
+            .get_many::<String>("allow-dir")
+            .map(|values| values.cloned().collect())
+            .unwrap_or_default(),
+        max_idle: required_copy(matches, "max-idle"),
     })
 }
 
@@ -279,6 +300,18 @@ impl SandboxAdapter for SandboxRuntimeAdapter {
     ///
     /// cleanup 失败只记录 warning，不覆盖命令本身的成功或失败结果。
     async fn execute(&self, request: SandboxRequest) -> OrchestratorResult<CommandOutcome> {
+        if is_self_hosted_task_run(&request) {
+            let outcome = crate::internal::orchestrator::run_command_capture(
+                &request.cancellation,
+                &request.command,
+                &request.args,
+                Some(&request.stdin_data),
+                request.timeout,
+                CaptureMode::Combined,
+            )
+            .await;
+            return Ok(outcome);
+        }
         let custom_config = (!request.sandbox_config_path.is_empty())
             .then(|| Path::new(&request.sandbox_config_path));
         let working_directory =
@@ -332,6 +365,14 @@ pub async fn run_orchestrator(
         skip_container_lock = arguments.skip_container_lock,
         "orchestrator configured"
     );
+
+    if let Some(ca_bundle) = &arguments.ca_bundle {
+        crate::internal::api::build_reqwest_client(None, None, Some(ca_bundle))?;
+        // SAFETY: orchestrator 仅在启动初始化阶段、尚未并发读取环境变量前设置透传 CA 路径。
+        unsafe { std::env::set_var("OMA_CA_BUNDLE", ca_bundle) };
+    } else if let Some(env_ca) = crate::internal::api::resolve_ca_bundle_path(None) {
+        crate::internal::api::build_reqwest_client(None, None, Some(&env_ca))?;
+    }
 
     let _container_lock = if arguments.skip_container_lock {
         tracing::warn!(
@@ -425,14 +466,30 @@ pub async fn run_orchestrator(
     }
     if sandbox_enabled {
         let target_version = std::env::var("SANDBOX_RUNTIME_VERSION").unwrap_or_default();
-        install_sandbox_runtime(&setup_cancellation, &target_version)
-            .await
-            .map_err(|error| format!("failed to install sandbox-runtime: {error}"))?;
+        if !target_version.is_empty() && target_version != "current" {
+            install_sandbox_runtime(&setup_cancellation, &target_version)
+                .await
+                .map_err(|error| format!("failed to install sandbox-runtime: {error}"))?;
+        } else if let Err(native_err) = native_sandbox_available() {
+            let srt_ok = std::env::var("SRT_BINARY_PATH")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|p| Path::new(&p).exists())
+                .unwrap_or(false);
+            if !srt_ok {
+                return Err(format!(
+                    "sandbox-runtime unavailable (fail-closed): {native_err}"
+                ));
+            }
+        }
     }
 
-    let working_directory = std::env::current_dir()
-        .map_err(|error| format!("failed to get current working directory: {error}"))?;
-    tracing::info!("working_dir" = ?(working_directory.display().to_string()), "{}", "using current working directory for sandbox");
+    let working_directory = match &arguments.working_directory {
+        Some(dir) => dir.clone(),
+        None => std::env::current_dir()
+            .map_err(|error| format!("failed to get current working directory: {error}"))?,
+    };
+    tracing::info!("working_dir" = ?(working_directory.display().to_string()), "{}", "using working directory for sandbox");
 
     let (execute_command, execute_arguments) = match &arguments.execute_hook {
         Some(command) => (command.clone(), Vec::new()),
@@ -443,12 +500,31 @@ pub async fn run_orchestrator(
                 "--input-format=v1".to_owned(),
                 "--working-directory".to_owned(),
                 working_directory.display().to_string(),
+                "--api-url".to_owned(),
+                arguments.api_url.clone(),
+                "--sandbox-backend".to_owned(),
+                arguments.sandbox_backend.to_string(),
+                "--max-idle".to_owned(),
+                format!("{}s", arguments.max_idle.as_secs()),
             ];
             if !organization_id.is_empty() {
                 execute_arguments.extend(["--organization-id".to_owned(), organization_id]);
             }
             if !environment_id.is_empty() {
                 execute_arguments.extend(["--environment-id".to_owned(), environment_id]);
+            }
+            if let Some(ca_bundle) = &arguments.ca_bundle {
+                execute_arguments
+                    .extend(["--ca-bundle".to_owned(), ca_bundle.display().to_string()]);
+            }
+            if let Some(key_file) = &arguments.service_key_file {
+                execute_arguments.extend([
+                    "--service-key-file".to_owned(),
+                    key_file.display().to_string(),
+                ]);
+            }
+            for allow_dir in &arguments.allow_dirs {
+                execute_arguments.extend(["--allow-dir".to_owned(), allow_dir.clone()]);
             }
             if arguments.skip_git_config {
                 execute_arguments.push("--skip-git-config".to_owned());
@@ -551,4 +627,15 @@ async fn run_orchestrator_until_signal(
         Err(_) => tracing::warn!("{}", "orchestrator shutdown timed out after 30 seconds"),
     }
     Ok(())
+}
+
+/// 判断当前编排器是否以自托管模式调用自身的 `task-run` 子命令。
+fn is_self_hosted_task_run(request: &SandboxRequest) -> bool {
+    if request.args.first().map(String::as_str) != Some("task-run") {
+        return false;
+    }
+    let Ok(work) = crate::internal::input::parse_v1_work_response(&request.stdin_data) else {
+        return false;
+    };
+    crate::internal::input::decode_self_hosted_work_secret(&work.secret).is_some()
 }

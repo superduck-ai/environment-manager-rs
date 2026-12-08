@@ -532,46 +532,54 @@ pub async fn run(work: &Path, cancel: CancellationToken, a: &Value) -> ToolResul
     let full = patterns
         .iter()
         .any(|p| negation(p).1 || p.contains('[') || has_extglob(p));
-    let executable = match util::executable("rg").await {
-        Ok(p) => p,
-        Err(e) => return ToolResult::error(format!("glob (rg) err: {e}: ")),
-    };
-    let mut cmd = Command::new(&executable);
-    cmd.arg("--files");
-    if !full {
-        for p in &patterns {
-            cmd.arg("-g").arg(p);
-        }
-    }
-    cmd.args(["--sort=modified", "--no-ignore", "--hidden"])
-        .current_dir(&dir)
-        .kill_on_drop(true);
-    let result = tokio::select! {_=cancel.cancelled()=>return ToolResult::error("glob (rg) err: signal: killed: "),v=cmd.output()=>v};
-    let out = match result {
-        Ok(o) => o,
-        Err(e) => {
-            return ToolResult::error(format!(
-                "glob (rg) err: {}: ",
-                if !dir.exists() {
-                    util::io_error("chdir", &dir, &e)
-                } else {
-                    format!("fork/exec {}: {}", executable.display(), util::errno(&e))
+    let raw_files: Vec<String> = match util::executable("rg").await {
+        Ok(executable) => {
+            let mut cmd = Command::new(&executable);
+            cmd.arg("--files");
+            if !full {
+                for p in &patterns {
+                    cmd.arg("-g").arg(p);
                 }
-            ));
+            }
+            cmd.args(["--sort=modified", "--no-ignore", "--hidden"])
+                .current_dir(&dir)
+                .kill_on_drop(true);
+            let result = tokio::select! {_=cancel.cancelled()=>return ToolResult::error("glob (rg) err: signal: killed: "),v=cmd.output()=>v};
+            let out = match result {
+                Ok(o) => o,
+                Err(e) => {
+                    return ToolResult::error(format!(
+                        "glob (rg) err: {}: ",
+                        if !dir.exists() {
+                            util::io_error("chdir", &dir, &e)
+                        } else {
+                            format!("fork/exec {}: {}", executable.display(), util::errno(&e))
+                        }
+                    ));
+                }
+            };
+            let code = out.status.code().unwrap_or(-1);
+            if code != 0 && code != 1 {
+                return ToolResult::error(format!(
+                    "glob (rg) err: exit status {code}: {}",
+                    crate::util::lossy(&out.stderr)
+                ));
+            }
+            crate::util::lossy(&out.stdout)
+                .trim_end_matches('\n')
+                .split('\n')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
         }
+        Err(_) => match walk_files_builtin(&dir, &cancel) {
+            Ok(list) => list,
+            Err(e) => return ToolResult::error(format!("glob err: {e}")),
+        },
     };
-    let code = out.status.code().unwrap_or(-1);
-    if code != 0 && code != 1 {
-        return ToolResult::error(format!(
-            "glob (rg) err: exit status {code}: {}",
-            crate::util::lossy(&out.stderr)
-        ));
-    }
-    let text = crate::util::lossy(&out.stdout);
-    let mut files: Vec<_> = text
-        .trim_end_matches('\n')
-        .split('\n')
-        .filter(|s| !s.is_empty())
+    let mut files: Vec<&str> = raw_files
+        .iter()
+        .map(String::as_str)
         .filter(|s| matches_set(&matchers, s))
         .collect();
     let total = files.len();
@@ -615,4 +623,40 @@ fn matches_set(gs: &[Glob], s: &str) -> bool {
         }
     }
     !positive || found
+}
+
+/// 在宿主机未安装 `rg` 时以纯 Rust 递归遍历目录并按修改时间升序返回相对路径。
+fn walk_files_builtin(root: &Path, cancel: &CancellationToken) -> Result<Vec<String>, String> {
+    if !root.exists() {
+        return Err(format!("directory does not exist: {}", root.display()));
+    }
+    let mut entries: Vec<(std::time::SystemTime, String)> = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if cancel.is_cancelled() {
+            return Err("signal: killed".into());
+        }
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in read_dir.filter_map(Result::ok) {
+            let path = item.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file()
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                entries.push((mtime, rel.to_string_lossy().replace('\\', "/")));
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(entries.into_iter().map(|(_, p)| p).collect())
 }

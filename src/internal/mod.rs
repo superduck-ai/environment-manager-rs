@@ -19,6 +19,7 @@ pub mod packages;
 pub mod podmonitor;
 pub mod process;
 pub mod sandbox;
+pub mod self_hosted;
 pub mod session;
 pub mod sources;
 pub mod tunnel;

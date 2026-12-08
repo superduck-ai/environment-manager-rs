@@ -1,9 +1,10 @@
 //! CCRv2 CONNECT-over-WebSocket agent proxy 中继实现。
 
+#[cfg(target_os = "linux")]
+use std::io;
 use std::{
     ffi::OsString,
     future::pending,
-    io,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -15,6 +16,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use futures_util::{SinkExt as _, StreamExt as _};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use httparse::{EMPTY_HEADER, Request, Status};
+#[cfg(target_os = "linux")]
 use nix::sys::prctl::set_dumpable;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
@@ -252,6 +254,7 @@ fn agent_proxy_start_error(error: impl std::fmt::Display) -> ClaudeError {
 
 /// 尽力禁止同 UID 进程通过 ptrace 读取父进程中的会话 token。
 fn set_non_dumpable() {
+    #[cfg(target_os = "linux")]
     if let Err(error) = set_dumpable(false) {
         eprintln!(
             "[upstreamproxy] prctl(PR_SET_DUMPABLE, 0) failed: {}",

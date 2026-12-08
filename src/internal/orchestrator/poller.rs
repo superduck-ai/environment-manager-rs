@@ -40,13 +40,23 @@ pub fn new_poller_with_worker_id(
         worker_id = local_hostname().unwrap_or_default();
     }
 
+    let http_client = crate::internal::api::build_reqwest_client(
+        None,
+        Some(Duration::from_secs(30)),
+        None,
+    )
+    .unwrap_or_else(|error| {
+        tracing::warn!(error = %error, "failed to configure custom CA for poller; falling back to default client");
+        reqwest::Client::new()
+    });
+
     Poller {
         api_base_url,
         environment_id,
         auth_token: auth_token.into(),
         worker_id,
         reclaim_older_than_ms,
-        http_client: reqwest::Client::new(),
+        http_client,
     }
 }
 
@@ -130,7 +140,11 @@ impl Poller {
             OrchestratorError::message(format!("failed to read poll response body: {error}"))
         })?;
 
-        if status == reqwest::StatusCode::OK && (body.is_empty() || body.as_ref() == b"null") {
+        let trimmed_body = body.trim_ascii();
+        if status == reqwest::StatusCode::NO_CONTENT
+            || (status == reqwest::StatusCode::OK
+                && (trimmed_body.is_empty() || trimmed_body == b"null"))
+        {
             tracing::debug!("poll_duration" = ?(duration_nanoseconds(poll_duration)), "request_id" = ?(request_id), "{}", "queue empty");
             return Ok(None);
         }
@@ -199,9 +213,23 @@ fn local_hostname() -> Option<String> {
         .find_map(|path| std::fs::read_to_string(path).ok())
         .map(|hostname| hostname.trim().to_owned())
         .filter(|hostname| !hostname.is_empty())
+        .or_else(posix_hostname)
         .or_else(|| {
             std::env::var("HOSTNAME")
                 .ok()
                 .filter(|value| !value.is_empty())
         })
+}
+
+/// 通过 POSIX `gethostname` 系统调用获取本机主机名。
+fn posix_hostname() -> Option<String> {
+    let mut buf = [0_u8; 256];
+    // SAFETY: `buf` 是有效可写栈缓冲区，长度与传入 `gethostname` 的字节数一致。
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    let hostname = std::str::from_utf8(&buf[..end]).ok()?.trim().to_owned();
+    (!hostname.is_empty()).then_some(hostname)
 }

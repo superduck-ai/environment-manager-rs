@@ -11,6 +11,7 @@ mod retry;
 mod session_ingress_backend;
 mod session_ingress_client;
 mod session_ingress_types;
+mod tls;
 mod types;
 mod work_client;
 
@@ -26,6 +27,7 @@ pub use session_ingress_types::{
     new_env_manager_log_event, new_env_manager_log_event_data, new_result_event,
     new_synthetic_assistant_message,
 };
+pub use tls::{build_reqwest_client, build_reqwest_client_builder, resolve_ca_bundle_path};
 pub use types::*;
 pub use work_client::WorkClient;
 

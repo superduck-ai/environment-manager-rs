@@ -119,11 +119,11 @@ impl HttpClient {
             .timeout
             .filter(|timeout| !timeout.is_zero())
             .unwrap_or(Duration::from_secs(5 * 60));
-        let http_client = reqwest::Client::builder()
-            .timeout(timeout)
-            .connect_timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|error| ApiError::message(format!("failed to create HTTP client: {error}")))?;
+        let http_client =
+            super::tls::build_reqwest_client(Some(timeout), Some(Duration::from_secs(30)), None)
+                .map_err(|error| {
+                    ApiError::message(format!("failed to create HTTP client: {error}"))
+                })?;
 
         let mut default_headers = HeaderMap::new();
         for (key, value) in options.default_headers {
