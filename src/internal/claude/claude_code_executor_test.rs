@@ -420,6 +420,83 @@ async fn session_agent_proxy_download_uses_effective_endpoint() {
         server.verify().await;
     }
     assert!(!home.path().join(".ccr/ca-bundle.crt").exists());
+    assert!(!home.path().join(".ccr/apt.conf").exists());
+}
+
+/// apt 快照必须取子进程最终看到的 APT_CONFIG：宿主进程环境（E2B envd 默认环境）
+/// 依次被 config、startup environment 覆盖。
+#[tokio::test]
+async fn session_agent_proxy_snapshots_child_visible_apt_config() {
+    if !crate::internal::enter_isolated_process_test(concat!(
+        module_path!(),
+        "::session_agent_proxy_snapshots_child_visible_apt_config"
+    )) {
+        return;
+    }
+    let home = TempDir::new().unwrap();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/v1/code/upstreamproxy/ca-cert"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("test-ccr-ca"))
+        .mount(&server)
+        .await;
+    let [process, configured, startup_file] = ["process", "config", "startup"].map(|layer| {
+        let path = home.path().join(format!("{layer}-apt.conf"));
+        std::fs::write(&path, format!("Test::Layer \"{layer}\";\n")).unwrap();
+        path.display().to_string()
+    });
+    // SAFETY: 独立测试进程只运行本测试；在启动 relay 与读取环境前完成宿主环境设置。
+    unsafe {
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("TMPDIR", home.path());
+        std::env::set_var("CLAUDE_CODE_REMOTE", "true");
+        std::env::set_var("CCR_UPSTREAM_PROXY_ENABLED", "true");
+        std::env::set_var("ANTHROPIC_BASE_URL", server.uri());
+        std::env::set_var("NO_PROXY", "127.0.0.1");
+        std::env::set_var("no_proxy", "127.0.0.1");
+        std::env::set_var("APT_CONFIG", &process);
+    }
+    let mut auth = AuthContext::default();
+    auth.set_session_ingress_token("session-token");
+    for (config_value, startup_value, expected_layer) in [
+        (None, None, "process"),
+        (Some(&configured), None, "config"),
+        (Some(&configured), Some(&startup_file), "startup"),
+    ] {
+        let mut cfg = empty_config();
+        if let Some(value) = config_value {
+            cfg.environment
+                .insert("APT_CONFIG".to_owned(), value.clone());
+        }
+        let mut startup = StartupContext {
+            use_code_sessions: true,
+            ..StartupContext::default()
+        };
+        if let Some(value) = startup_value {
+            startup
+                .environment_variables
+                .insert("APT_CONFIG".to_owned(), value.clone());
+        }
+        let child_value = make_executor(cfg.clone(), startup.clone())
+            .build_child_environment()
+            .into_iter()
+            .rev()
+            .find(|(key, _)| key == "APT_CONFIG")
+            .map(|(_, value)| value.into_string().unwrap());
+        let expected_file = home.path().join(format!("{expected_layer}-apt.conf"));
+        assert_eq!(child_value, Some(expected_file.display().to_string()));
+
+        let proxy = prepare_session_agent_proxy(&cfg, "session-123", Some(&startup), &auth)
+            .await
+            .unwrap()
+            .expect("enabled relay must start");
+        let generated = std::fs::read_to_string(home.path().join(".ccr/apt.conf")).unwrap();
+        assert!(
+            generated.starts_with(&format!("Test::Layer \"{expected_layer}\";\n")),
+            "{generated}"
+        );
+        drop(proxy);
+    }
 }
 
 /// 开启 CCRv2 relay 却没有 ingress token 时必须在 spawn Claude 前失败。

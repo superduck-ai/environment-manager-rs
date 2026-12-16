@@ -2,9 +2,11 @@
 
 use std::{
     ffi::OsString,
+    fs::Permissions,
     future::pending,
-    io,
+    io::{self, Write as _},
     net::SocketAddr,
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -44,6 +46,12 @@ use super::types::ClaudeError;
 pub(super) const STALE_RELAY_TOKEN_PATH: &str = "/run/ccr/session_token";
 const SYSTEM_CA_BUNDLE_PATH: &str = "/etc/ssl/certs/ca-certificates.crt";
 const CA_CERT_PATH: &str = "/v1/code/upstreamproxy/ca-cert";
+/// apt 专用 CA 副本所在随机目录的前缀；目录每次 relay 启动新建，不做清理。
+const APT_CA_DIRECTORY_PREFIX: &str = "oma-ccr-apt-";
+/// CA bundle 与 apt 配置都是公开材料；root apt 降权到 `_apt` 后仍需读取。
+const PUBLIC_FILE_MODE: u32 = 0o644;
+/// apt 专用 CA 目录只需可遍历，不允许其它用户写入。
+const PUBLIC_DIRECTORY_MODE: u32 = 0o755;
 const WEBSOCKET_PATH: &str = "/v1/code/upstreamproxy/ws";
 const CA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(5);
 const WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -75,6 +83,10 @@ pub(super) struct AgentProxyConfig {
     pub(super) api_base_url: String,
     pub(super) session_id: String,
     pub(super) token: String,
+    /// 子进程原本会看到的 `APT_CONFIG`（startup environment > config > manager 进程环境，
+    /// 与 `build_child_environment` 的覆盖顺序一致）；生成的 apt 配置会快照其内容。
+    /// 没有这样的值时生成文件只含 CaInfo，apt 仍照常读取 `apt.conf.d` 与 `apt.conf`。
+    pub(super) existing_apt_config: Option<PathBuf>,
 }
 
 /// 已启动的本地 relay。显式 shutdown 负责等待 listener 退出，Drop 仅兜底取消。
@@ -91,6 +103,8 @@ pub(super) struct AgentProxy;
 struct AgentProxyPaths {
     system_ca: PathBuf,
     ca_bundle: PathBuf,
+    apt_config: PathBuf,
+    apt_ca_parent: PathBuf,
 }
 
 struct RelayConfig {
@@ -134,15 +148,23 @@ impl AgentProxyPaths {
             .ok_or_else(|| anyhow!("HOME is not set"))?;
         Ok(Self {
             system_ca: PathBuf::from(SYSTEM_CA_BUNDLE_PATH),
-            ca_bundle: PathBuf::from(home).join(".ccr/ca-bundle.crt"),
+            ca_bundle: PathBuf::from(&home).join(".ccr/ca-bundle.crt"),
+            apt_config: PathBuf::from(home).join(".ccr/apt.conf"),
+            apt_ca_parent: std::env::temp_dir(),
         })
     }
 }
 
 impl AgentProxy {
     /// 准备 CA 并启动只监听回环地址的本地 relay。
-    pub(super) async fn start(config: AgentProxyConfig) -> Result<AgentProxyHandle, ClaudeError> {
+    pub(super) async fn start(
+        mut config: AgentProxyConfig,
+    ) -> Result<AgentProxyHandle, ClaudeError> {
         let paths = AgentProxyPaths::production().map_err(agent_proxy_start_error)?;
+        config.existing_apt_config = config
+            .existing_apt_config
+            .take()
+            .and_then(resolve_existing_apt_config);
         Self::start_with_paths(config, paths)
             .await
             .map_err(agent_proxy_start_error)
@@ -163,7 +185,9 @@ impl AgentProxy {
         let host = base_url
             .host_str()
             .ok_or_else(|| anyhow!("API base URL has no host"))?;
-        download_ca_bundle(&base_url, &paths.system_ca, &paths.ca_bundle).await?;
+        let bundle = download_ca_bundle(&base_url, &paths.system_ca, &paths.ca_bundle).await?;
+        let apt_config =
+            prepare_apt_trust(bundle, &paths, config.existing_apt_config.as_deref()).await;
 
         let mut websocket_url = base_url
             .join(WEBSOCKET_PATH)
@@ -191,7 +215,7 @@ impl AgentProxy {
 
         let listener = bind_local_listener(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
         let port = listener.local_addr()?.port();
-        let environment = proxy_environment(port, &paths.ca_bundle, host)?;
+        let environment = proxy_environment(port, &paths.ca_bundle, apt_config.as_deref(), host)?;
 
         let cancellation = CancellationToken::new();
         let listener_cancellation = cancellation.clone();
@@ -260,8 +284,8 @@ fn set_non_dumpable() {
     }
 }
 
-/// 下载 CCR CA，与系统 bundle 合并后写入 Claude HOME。
-async fn download_ca_bundle(base_url: &Url, system_ca: &Path, output: &Path) -> Result<()> {
+/// 下载 CCR CA，与系统 bundle 合并后写入 Claude HOME，并返回合并后的内容。
+async fn download_ca_bundle(base_url: &Url, system_ca: &Path, output: &Path) -> Result<Vec<u8>> {
     download_ca_bundle_with_timeout(base_url, system_ca, output, CA_DOWNLOAD_TIMEOUT).await
 }
 
@@ -271,7 +295,7 @@ async fn download_ca_bundle_with_timeout(
     system_ca: &Path,
     output: &Path,
     timeout: Duration,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     let endpoint = base_url.join(CA_CERT_PATH)?;
     let ccr_ca = reqwest::Client::builder()
         .timeout(timeout)
@@ -297,8 +321,139 @@ async fn download_ca_bundle_with_timeout(
     bundle.extend_from_slice(&system_ca);
     bundle.push(b'\n');
     bundle.extend_from_slice(&ccr_ca);
-    tokio::fs::write(output, bundle).await?;
+    let output = output.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        write_public_file_atomically(&output, &bundle)?;
+        Ok(bundle)
+    })
+    .await?
+}
+
+/// 在目标同目录写临时文件，显式设为 0644 后 rename；读者只会看到完整的旧内容或新内容。
+fn write_public_file_atomically(path: &Path, contents: &[u8]) -> Result<()> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| anyhow!("{} has no parent directory", path.display()))?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(contents)?;
+    file.as_file()
+        .set_permissions(Permissions::from_mode(PUBLIC_FILE_MODE))?;
+    file.persist(path).map_err(|error| error.error)?;
     Ok(())
+}
+
+/// 相对 `APT_CONFIG` 在 relay 启动时按 manager cwd 一次性解析；之后 apt 的 cwd
+/// 不再影响快照来源。
+fn resolve_existing_apt_config(path: PathBuf) -> Option<PathBuf> {
+    if path.is_absolute() {
+        return Some(path);
+    }
+    match std::env::current_dir() {
+        Ok(directory) => Some(directory.join(path)),
+        Err(error) => {
+            tracing::warn!(error = %error, path = %path.display(), "Ignoring relative APT_CONFIG for CCR upstream proxy");
+            None
+        }
+    }
+}
+
+/// 生成 apt 专用信任配置；失败只告警并返回 `None`，此时 apt 行为与未接入前一致。
+///
+/// 注入条件与 `SSL_CERT_FILE` 相同：CCR 代理启用且 CA 下载成功，而不是「MITM 开启」。
+/// relay 无法得知上游是否做 MITM；MITM 关闭时 CA 中多出的证书不会被用到，apt 仍可用。
+async fn prepare_apt_trust(
+    bundle: Vec<u8>,
+    paths: &AgentProxyPaths,
+    existing_apt_config: Option<&Path>,
+) -> Option<PathBuf> {
+    let apt_config = paths.apt_config.clone();
+    let apt_ca_parent = paths.apt_ca_parent.clone();
+    let existing_apt_config = existing_apt_config.map(Path::to_path_buf);
+    let result = tokio::task::spawn_blocking(move || {
+        write_apt_trust(
+            &bundle,
+            &apt_config,
+            &apt_ca_parent,
+            existing_apt_config.as_deref(),
+        )
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|result| result);
+    match result {
+        Ok(path) => Some(path),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "Skipping APT_CONFIG for CCR upstream proxy");
+            None
+        }
+    }
+}
+
+/// apt 使用 GnuTLS，不读取 `SSL_CERT_FILE`，只认 `Acquire::https::CaInfo`。
+///
+/// root 运行的 apt 会降权到 `_apt` 读取 CaInfo，而 HOME 常为 0700，所以 CA 副本放在
+/// manager 在临时目录下独占新建的随机目录（0755/0644）中，与 manager 的 euid 无关；
+/// 这也覆盖了非 root manager 下的 `sudo -E apt-get`。`apt.conf` 由 apt 主进程读取，
+/// 仍放在 HOME。已有 `APT_CONFIG` 的内容会被快照进来，不用 `#include`：被包含文件
+/// 消失会让 apt 整体失败。`/etc/apt/apt.conf.d` 在 `APT_CONFIG` 之后读取，其中同键的
+/// CaInfo 会覆盖这里的值，这是已知限制。
+fn write_apt_trust(
+    bundle: &[u8],
+    apt_config: &Path,
+    apt_ca_parent: &Path,
+    existing_apt_config: Option<&Path>,
+) -> Result<PathBuf> {
+    if apt_config.to_str().is_none() {
+        bail!("apt config path is not UTF-8");
+    }
+    let directory = tempfile::Builder::new()
+        .prefix(APT_CA_DIRECTORY_PREFIX)
+        .tempdir_in(apt_ca_parent)
+        .context("failed to create apt CA directory")?
+        .keep();
+    std::fs::set_permissions(&directory, Permissions::from_mode(PUBLIC_DIRECTORY_MODE))?;
+    let ca = directory.join("ca-bundle.crt");
+    let ca_value = ca
+        .to_str()
+        .filter(|value| !value.contains(['"', '\n', '\r']))
+        .ok_or_else(|| anyhow!("apt CA path cannot be written to apt config"))?
+        .to_owned();
+    write_public_file_atomically(&ca, bundle)?;
+
+    let mut contents = existing_apt_config
+        .and_then(|existing| snapshot_apt_config(existing, apt_config))
+        .unwrap_or_default();
+    if !contents.is_empty() && !contents.ends_with(b"\n") {
+        contents.push(b'\n');
+    }
+    contents.extend_from_slice(format!("Acquire::https::CaInfo \"{ca_value}\";\n").as_bytes());
+    let parent = apt_config
+        .parent()
+        .ok_or_else(|| anyhow!("apt config path has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    write_public_file_atomically(apt_config, &contents)?;
+    Ok(apt_config.to_path_buf())
+}
+
+/// 读取用户原有 apt 配置的快照；不是可读普通文件或就是生成文件本身时告警并省略。
+fn snapshot_apt_config(existing: &Path, generated: &Path) -> Option<Vec<u8>> {
+    let skip = |reason: &str| {
+        tracing::warn!(path = %existing.display(), reason, "Not carrying existing APT_CONFIG into CCR upstream proxy apt config");
+        None
+    };
+    let metadata = match std::fs::metadata(existing) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => return skip("not a regular file"),
+        Err(_) => return skip("not readable"),
+    };
+    if std::fs::metadata(generated).is_ok_and(|generated| {
+        generated.dev() == metadata.dev() && generated.ino() == metadata.ino()
+    }) {
+        return skip("same file as generated apt config");
+    }
+    std::fs::read(existing)
+        .ok()
+        .or_else(|| skip("not readable"))
 }
 
 /// 绑定本地回环 listener，并为启动失败补充稳定上下文。
@@ -308,10 +463,11 @@ async fn bind_local_listener(address: SocketAddr) -> Result<TcpListener> {
         .context("failed to bind local upstream proxy relay")
 }
 
-/// 构造 HTTPS proxy、NO_PROXY 与各运行时 CA 环境变量。
+/// 构造 HTTPS proxy、NO_PROXY 与各运行时 CA 环境变量；apt 配置生成成功时追加 `APT_CONFIG`。
 fn proxy_environment(
     port: u16,
     ca_bundle: &Path,
+    apt_config: Option<&Path>,
     api_host: &str,
 ) -> Result<Vec<(OsString, OsString)>> {
     let proxy_url = format!("http://127.0.0.1:{port}");
@@ -333,6 +489,11 @@ fn proxy_environment(
         ("CURL_CA_BUNDLE", ca_bundle),
     ]
     .into_iter()
+    .chain(
+        apt_config
+            .and_then(Path::to_str)
+            .map(|path| ("APT_CONFIG", path)),
+    )
     .map(|(key, value)| (OsString::from(key), OsString::from(value)))
     .collect())
 }
@@ -755,8 +916,22 @@ mod tests {
 
     #[test]
     fn proxy_environment_preserves_legacy_bypasses_and_dynamic_api_host() {
-        let generated =
-            proxy_environment(4321, Path::new("/tmp/ccr-ca.pem"), "control.example.test").unwrap();
+        let without_apt = proxy_environment(
+            4321,
+            Path::new("/tmp/ccr-ca.pem"),
+            None,
+            "control.example.test",
+        )
+        .unwrap();
+        assert!(without_apt.iter().all(|(key, _)| key != "APT_CONFIG"));
+        let generated = proxy_environment(
+            4321,
+            Path::new("/tmp/ccr-ca.pem"),
+            Some(Path::new("/home/test/.ccr/apt.conf")),
+            "control.example.test",
+        )
+        .unwrap();
+        assert_eq!(generated.len(), without_apt.len() + 1);
         let environment = generated
             .iter()
             .map(|(key, value)| {
@@ -781,6 +956,7 @@ mod tests {
         ] {
             assert_eq!(environment[key], "/tmp/ccr-ca.pem");
         }
+        assert_eq!(environment["APT_CONFIG"], "/home/test/.ccr/apt.conf");
 
         let mut child_environment = vec![
             (OsString::from("HTTPS_PROXY"), OsString::from("http://old")),
@@ -824,11 +1000,187 @@ mod tests {
                 .unwrap();
         });
         let base_url = Url::parse(&format!("http://{address}")).unwrap();
-        download_ca_bundle(&base_url, &system_ca, &output)
+        let bundle = download_ca_bundle(&base_url, &system_ca, &output)
             .await
             .unwrap();
         server.await.unwrap();
-        assert_eq!(tokio::fs::read(output).await.unwrap(), b"SYSTEM-CA\nCCR-CA");
+        assert_eq!(bundle, b"SYSTEM-CA\nCCR-CA");
+        assert_eq!(tokio::fs::read(&output).await.unwrap(), bundle);
+        assert_eq!(mode(&output), 0o644);
+    }
+
+    /// 读取文件权限位，供 apt 公开材料的权限契约断言使用。
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// 从生成的 apt 配置中取出 CaInfo 指向的路径。
+    fn apt_ca_info(apt_config: &Path) -> PathBuf {
+        let contents = std::fs::read_to_string(apt_config).unwrap();
+        let line = contents
+            .lines()
+            .rev()
+            .find(|line| line.starts_with("Acquire::https::CaInfo "))
+            .unwrap();
+        PathBuf::from(
+            line.trim_start_matches("Acquire::https::CaInfo \"")
+                .trim_end_matches("\";"),
+        )
+    }
+
+    #[test]
+    fn apt_trust_copies_ca_to_fresh_public_directory() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::set_permissions(&home, Permissions::from_mode(0o700)).unwrap();
+        let apt_config = home.join(".ccr/apt.conf");
+        let parent = temp.path().join("tmp");
+        std::fs::create_dir(&parent).unwrap();
+
+        let generated = write_apt_trust(b"BUNDLE", &apt_config, &parent, None).unwrap();
+        assert_eq!(generated, apt_config);
+        let ca = apt_ca_info(&apt_config);
+        let directory = ca.parent().unwrap();
+        assert_eq!(directory.parent().unwrap(), parent);
+        assert!(
+            directory
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(APT_CA_DIRECTORY_PREFIX)
+        );
+        assert_eq!(std::fs::read(&ca).unwrap(), b"BUNDLE");
+        assert_eq!(mode(directory), 0o755);
+        assert_eq!(mode(&ca), 0o644);
+        assert_eq!(mode(&apt_config), 0o644);
+        assert_eq!(
+            std::fs::read_to_string(&apt_config).unwrap(),
+            format!("Acquire::https::CaInfo \"{}\";\n", ca.display())
+        );
+
+        // 每次启动都新建目录，旧目录保留；apt.conf 原子替换为指向新副本。
+        write_apt_trust(b"ROTATED", &apt_config, &parent, None).unwrap();
+        let rotated = apt_ca_info(&apt_config);
+        assert_ne!(rotated, ca);
+        assert_eq!(std::fs::read(&rotated).unwrap(), b"ROTATED");
+        assert_eq!(std::fs::read(&ca).unwrap(), b"BUNDLE");
+        assert_eq!(std::fs::read_dir(home.join(".ccr")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn apt_trust_snapshots_existing_apt_config() {
+        let temp = TempDir::new().unwrap();
+        let apt_config = temp.path().join("home/.ccr/apt.conf");
+        let user_config = temp.path().join("user-apt.conf");
+        std::fs::write(
+            &user_config,
+            "Acquire::Retries \"7\";\nAcquire::https::CaInfo \"/user.crt\";",
+        )
+        .unwrap();
+
+        write_apt_trust(b"CA", &apt_config, temp.path(), Some(&user_config)).unwrap();
+        std::fs::remove_file(&user_config).unwrap();
+        let contents = std::fs::read_to_string(&apt_config).unwrap();
+        let ca = apt_ca_info(&apt_config);
+        assert_eq!(
+            contents,
+            format!(
+                "Acquire::Retries \"7\";\nAcquire::https::CaInfo \"/user.crt\";\nAcquire::https::CaInfo \"{}\";\n",
+                ca.display()
+            )
+        );
+        assert!(!contents.contains("#include"));
+    }
+
+    #[test]
+    fn apt_trust_omits_unusable_or_self_referencing_apt_config() {
+        let temp = TempDir::new().unwrap();
+        let apt_config = temp.path().join("home/.ccr/apt.conf");
+        let only_ca = |apt_config: &Path| {
+            format!(
+                "Acquire::https::CaInfo \"{}\";\n",
+                apt_ca_info(apt_config).display()
+            )
+        };
+        for existing in [temp.path().join("missing.conf"), temp.path().to_path_buf()] {
+            write_apt_trust(b"CA", &apt_config, temp.path(), Some(&existing)).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&apt_config).unwrap(),
+                only_ca(&apt_config)
+            );
+        }
+
+        // 上一次生成的文件或指向它的链接都不能再被快照，避免重复累积。
+        let alias = temp.path().join("alias.conf");
+        std::os::unix::fs::symlink(&apt_config, &alias).unwrap();
+        for existing in [apt_config.clone(), alias] {
+            write_apt_trust(b"CA", &apt_config, temp.path(), Some(&existing)).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&apt_config).unwrap(),
+                only_ca(&apt_config)
+            );
+        }
+    }
+
+    #[test]
+    fn apt_trust_rejects_unquotable_paths_and_resolves_relative_config() {
+        let temp = TempDir::new().unwrap();
+        let quoted = temp.path().join("quote\"dir");
+        std::fs::create_dir(&quoted).unwrap();
+        let apt_config = temp.path().join("home/.ccr/apt.conf");
+        assert!(write_apt_trust(b"CA", &apt_config, &quoted, None).is_err());
+        assert!(!apt_config.exists());
+
+        let absolute = PathBuf::from("/etc/user-apt.conf");
+        assert_eq!(
+            resolve_existing_apt_config(absolute.clone()),
+            Some(absolute)
+        );
+        assert_eq!(
+            resolve_existing_apt_config(PathBuf::from("user/apt.conf")),
+            Some(std::env::current_dir().unwrap().join("user/apt.conf"))
+        );
+    }
+
+    #[tokio::test]
+    async fn apt_trust_failure_only_skips_apt_config() {
+        let temp = TempDir::new().unwrap();
+        let paths = AgentProxyPaths {
+            system_ca: temp.path().join("system.pem"),
+            ca_bundle: temp.path().join("ca-bundle.crt"),
+            apt_config: temp.path().join("apt.conf"),
+            apt_ca_parent: temp.path().join("missing-parent"),
+        };
+        assert_eq!(prepare_apt_trust(b"CA".to_vec(), &paths, None).await, None);
+        assert!(!paths.apt_config.exists());
+
+        let paths = AgentProxyPaths {
+            apt_ca_parent: temp.path().to_path_buf(),
+            ..paths
+        };
+        assert_eq!(
+            prepare_apt_trust(b"CA".to_vec(), &paths, None).await,
+            Some(paths.apt_config.clone())
+        );
+    }
+
+    #[test]
+    fn public_file_write_replaces_atomically_with_fixed_mode() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("ca-bundle.crt");
+        std::fs::write(&path, b"OLD").unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        write_public_file_atomically(&path, b"NEW").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"NEW");
+        assert_eq!(mode(&path), 0o644);
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+
+        let blocked = temp.path().join("not-a-directory");
+        std::fs::write(&blocked, b"file").unwrap();
+        assert!(write_public_file_atomically(&blocked.join("ca.pem"), b"NEW").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"NEW");
     }
 
     #[tokio::test]

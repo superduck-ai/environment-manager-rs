@@ -413,6 +413,8 @@ fn configure_process_environment(home: &TempDir) -> EnvironmentRestore {
     restore.set("SKIP_PLUGIN_MARKETPLACE", "true");
     restore.set("SKIP_GIT_CONFIG", "true");
     restore.set("TUNNEL_ENABLED", "");
+    // relay 会在 temp_dir 下新建 apt CA 目录；指向测试 HOME 以免写入真实系统临时目录。
+    restore.set("TMPDIR", home.path());
     restore
 }
 
@@ -589,9 +591,13 @@ async fn session_proxy_environment_reaches_real_executor_child() {
 exec python3 - <<'PY'
 import json, os, pathlib, socket, urllib.parse
 keys = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE",
-        "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"]
+        "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "APT_CONFIG"]
 environment = {key: os.environ[key] for key in keys}
 assert pathlib.Path(environment["GIT_SSL_CAINFO"]).is_file()
+apt = pathlib.Path(environment["APT_CONFIG"]).read_text()
+assert apt.startswith('Acquire::Retries "7";\n'), apt
+apt_ca = apt.splitlines()[-1].removeprefix('Acquire::https::CaInfo "').removesuffix('";')
+assert pathlib.Path(apt_ca).read_bytes() == pathlib.Path(environment["GIT_SSL_CAINFO"]).read_bytes()
 proxy = urllib.parse.urlsplit(environment["HTTPS_PROXY"])
 with socket.create_connection((proxy.hostname, proxy.port), timeout=2) as connection:
     connection.sendall(b"GET / HTTP/1.1\r\nHost: relay.test\r\n\r\n")
@@ -604,6 +610,8 @@ PY
     )
     .unwrap();
     std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let user_apt_config = home.path().join("user-apt.conf");
+    std::fs::write(&user_apt_config, "Acquire::Retries \"7\";\n").unwrap();
     let server = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/v1/code/upstreamproxy/ca-cert"))
@@ -636,6 +644,10 @@ PY
         ("ANTHROPIC_BASE_URL".to_owned(), server.uri()),
         ("HTTPS_PROXY".to_owned(), "http://127.0.0.1:1".to_owned()),
         ("GIT_SSL_CAINFO".to_owned(), "/missing-ca.pem".to_owned()),
+        (
+            "APT_CONFIG".to_owned(),
+            user_apt_config.display().to_string(),
+        ),
     ]);
     manager.executor_factory = Arc::new(
         |configuration,
@@ -1326,7 +1338,7 @@ async fn tool_claims_use_initialized_environment_and_stop_with_manager() {
         .respond_with(move |_:&wiremock::Request| {
             let index=claims_count.fetch_add(1,Ordering::SeqCst);
             let calls=match index {
-                0=>json!([{"call_uuid":first,"attempt":1,"tool":"bash","state":"dispatched","deadline_at":chrono::Utc::now()+chrono::Duration::seconds(60),"input":{"command":"test -n \"$http_proxy\" && test \"$http_proxy\" = \"$https_proxy\" && test \"$http_proxy\" != http://127.0.0.1:1 && test \"$NO_PROXY\" != '*' && test -f \"$SSL_CERT_FILE\" && printf '%s|%s|%s|%s|%s|%s' \"$PWD\" \"$RUNTIME_MCP_PROCESS_VALUE\" \"$RUNTIME_MCP_TEST_VALUE\" \"$RUNTIME_MCP_CONFIG_VALUE\" \"$RUNTIME_MCP_STARTUP_VALUE\" \"$RUNTIME_MCP_SHARED_VALUE\""}}]),
+                0=>json!([{"call_uuid":first,"attempt":1,"tool":"bash","state":"dispatched","deadline_at":chrono::Utc::now()+chrono::Duration::seconds(60),"input":{"command":"test -n \"$http_proxy\" && test \"$http_proxy\" = \"$https_proxy\" && test \"$http_proxy\" != http://127.0.0.1:1 && test \"$NO_PROXY\" != '*' && test -f \"$SSL_CERT_FILE\" && test -f \"$APT_CONFIG\" && apt_ca=\"$(sed -n 's/^Acquire::https::CaInfo .\\(.*\\).;$/\\1/p' \"$APT_CONFIG\")\" && test \"$(cat \"$apt_ca\")\" = \"$(cat \"$SSL_CERT_FILE\")\" && printf '%s|%s|%s|%s|%s|%s' \"$PWD\" \"$RUNTIME_MCP_PROCESS_VALUE\" \"$RUNTIME_MCP_TEST_VALUE\" \"$RUNTIME_MCP_CONFIG_VALUE\" \"$RUNTIME_MCP_STARTUP_VALUE\" \"$RUNTIME_MCP_SHARED_VALUE\""}}]),
                 1=>json!([{"call_uuid":second,"attempt":1,"tool":"bash","state":"dispatched","deadline_at":chrono::Utc::now()+chrono::Duration::seconds(60),"input":{"command":"trap 'touch stopped; exit 0' TERM; touch ready; sleep 30"}}]),
                 _=>json!([]),
             };

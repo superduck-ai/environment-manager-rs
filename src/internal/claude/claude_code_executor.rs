@@ -365,6 +365,13 @@ async fn prepare_agent_proxy(
         api_base_url,
         session_id: session_id.to_owned(),
         token: token.to_owned(),
+        existing_apt_config: Some(effective_environment_value(
+            config,
+            startup_context,
+            "APT_CONFIG",
+        ))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from),
     })
     .await?;
     tracing::info!(
