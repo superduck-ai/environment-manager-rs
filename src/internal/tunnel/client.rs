@@ -7,7 +7,7 @@
 use std::io;
 use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -42,29 +42,37 @@ use super::{
 /// 端口隧道 WebSocket 路径，必须与 oma-server 的 `porttunnel.Path` 一致；放在 `/v2` 下，
 /// 只按 `/v1`、`/v2` 前缀转发到 oma-server 的入口也能到达。
 const TUNNEL_PATH: &str = "/v2/sandbox/tunnel";
-/// 后端 WebSocket 握手超时。
+/// 后端 WebSocket 握手超时上限。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 首次握手重试的快速超时，兼顾冷缺页启动时间并避免黑洞 SYN/TLS 挂起 10 秒。
+const INITIAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// 主动取消时发送 close frame 的超时上限。
+const GRACEFUL_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// 读循环每次等待下一帧的最长时间。
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// 主连接 ping 间隔。
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// 最近 pong 超过该时长时强制重连。
 const PONG_TIMEOUT: Duration = Duration::from_secs(90);
-/// 单次响应、ping 或 close frame 写入上限。
+/// 单次响应、ping 或主动 close frame 写入上限。
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 重连退避上限。
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
-/// 重连退避起点；连接成功建立过之后，下一次断开从这里重新开始。
-const MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
-/// 流控模式下单次写入的超时；未协商流控时用 `WEBSOCKET_WRITE_TIMEOUT`。
+/// 重连退避起点；快速重试以降低恢复后瞬时网络波动的尾延迟。
+const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// 连接持续健康运行达到该时长后，首次断开跳过指数退避。
+const HEALTHY_CONNECTION_THRESHOLD: Duration = Duration::from_secs(5);
+/// 健康连接在非时钟跳变场景断开时叠加的随机重连抖动上限，防止服务端滚动发布惊群。
+const HEALTHY_RECONNECT_JITTER: Duration = Duration::from_millis(500);
+/// 流控模式下单次写入的超时；未协商流控时用 `WRITE_TIMEOUT`。
 /// 写入已不在读循环中，与网关写调用方的 30 秒对称。
 const FLOW_CONTROLLED_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// 时钟跳变探测的 tick 间隔。
-const CLOCK_JUMP_TICK: Duration = Duration::from_secs(1);
+const CLOCK_JUMP_TICK: Duration = Duration::from_millis(200);
 /// 相邻 tick 的墙上时钟差超过该值视为时钟跳变（可能是进程冻结、NTP 校时等）。
-const CLOCK_JUMP_THRESHOLD: Duration = Duration::from_secs(5);
+const CLOCK_JUMP_THRESHOLD: Duration = Duration::from_secs(1);
 /// 检测到时钟跳变后等待任意入站帧的时限。
-const CLOCK_JUMP_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const CLOCK_JUMP_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// 代理 CONNECT 响应 header 的最大尺寸，防止错误代理无界占用内存。
 const MAX_PROXY_RESPONSE_HEADER: usize = 64 * 1024;
 /// `httparse` 需要调用方提供 header 槽位；代理握手不使用这些字段，只需设置合理上限。
@@ -119,6 +127,9 @@ pub fn new_client(
 ) -> Result<Arc<Client>, TunnelError> {
     let http_handler = Arc::new(new_handler()?);
     let ws_handler = Arc::new(new_ws_handler());
+    let now_mono = Instant::now();
+    let wall_clock: Arc<dyn Fn() -> SystemTime + Send + Sync> = Arc::new(SystemTime::now);
+    let now_wall = (wall_clock)();
     let mut client = Client {
         http_handler: Some(http_handler),
         ws_handler: Some(ws_handler),
@@ -127,20 +138,31 @@ pub fn new_client(
         auth_token: SecretString::from(auth_token.into()),
         action_registry: None,
         writer: tokio::sync::Mutex::new(None),
+        run_cancellation: std::sync::Mutex::new(None),
         reader: tokio::sync::Mutex::new(None),
-        last_pong_time: std::sync::Mutex::new(Instant::now()),
+        last_pong_time: std::sync::Mutex::new(now_mono),
         flow_control: super::flow::FlowControl::default(),
         local_ws_queues: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         inbound_frames: std::sync::atomic::AtomicU64::new(0),
+        inbound_notify: tokio::sync::Notify::new(),
         skip_reconnect_backoff: std::sync::atomic::AtomicBool::new(false),
-        wall_clock: Arc::new(std::time::SystemTime::now),
+        wall_clock,
+        last_clock_sample: std::sync::Mutex::new((now_wall, now_mono)),
+        connected_at: std::sync::Mutex::new(now_mono),
         clock_jump_tick: CLOCK_JUMP_TICK,
+        clock_jump_threshold: CLOCK_JUMP_THRESHOLD,
         clock_jump_probe_timeout: CLOCK_JUMP_PROBE_TIMEOUT,
+        initial_connect_timeout: INITIAL_CONNECT_TIMEOUT,
+        connect_timeout: CONNECT_TIMEOUT,
+        initial_retry_delay: INITIAL_RETRY_DELAY,
+        healthy_connection_threshold: HEALTHY_CONNECTION_THRESHOLD,
+        healthy_reconnect_jitter: HEALTHY_RECONNECT_JITTER,
         flow_controlled_write_timeout: FLOW_CONTROLLED_WRITE_TIMEOUT,
     };
     for option in options {
         option(&mut client);
     }
+    client.record_clock_sample((client.wall_clock)(), Instant::now());
     Ok(Arc::new(client))
 }
 
@@ -153,9 +175,20 @@ pub fn with_action_registry(registry: Arc<Registry>) -> ClientOption {
 
 impl Client {
     ///
-    /// 构造固定 service endpoint，注入 Bearer 与 `X-Session-ID`，在十秒内完成握手并
-    /// 安装新的读写半部。已有连接会直接丢弃，和 在替换前调用底层 Close 一致。
+    /// 构造固定 service endpoint，注入 Bearer 与 `X-Session-ID`，在握手超时内完成建连并
+    /// 安装新的读写半部。已有连接会直接丢弃，与替换前关闭旧连接一致。
     pub async fn connect(&self, cancellation: &CancellationToken) -> Result<(), TunnelError> {
+        self.connect_with_timeout(cancellation, self.connect_timeout)
+            .await
+    }
+
+    /// 使用指定握手超时建立后端 WebSocket 连接，并刷新时钟与存活基线。
+    async fn connect_with_timeout(
+        &self,
+        cancellation: &CancellationToken,
+        connect_timeout: Duration,
+    ) -> Result<(), TunnelError> {
+        let started = Instant::now();
         let endpoint = self.tunnel_endpoint();
         let mut request = endpoint
             .into_client_request()
@@ -181,7 +214,7 @@ impl Client {
 
         let connected = tokio::select! {
             () = cancellation.cancelled() => return Err(TunnelError::message("operation cancelled")),
-            result = tokio::time::timeout(CONNECT_TIMEOUT, connect_websocket(request)) => result,
+            result = tokio::time::timeout(connect_timeout, connect_websocket(request)) => result,
         };
         let (socket, response) = match connected {
             Ok(Ok(connected)) => connected,
@@ -203,17 +236,30 @@ impl Client {
         self.flow_control.begin_connection(flow_control);
         *self.writer.lock().await = Some(writer);
         *self.reader.lock().await = Some(reader);
+        let now_mono = Instant::now();
         *self
             .last_pong_time
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
-        tracing::info!("session_id" = ?(self.session_id.clone()), "flow_control" = ?(flow_control), "{}", "tunnel_connected");
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = now_mono;
+        *self
+            .connected_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = now_mono;
+        self.record_clock_sample((self.wall_clock)(), now_mono);
+        tracing::info!(
+            "session_id" = ?(self.session_id.clone()),
+            "flow_control" = ?(flow_control),
+            "connect_ms" = started.elapsed().as_millis(),
+            "{}",
+            "tunnel_connected"
+        );
         Ok(())
     }
 
     ///
-    /// 独占 Connect 安装的 reader，同时运行请求读取与 ping loop；任一失败都会取消
-    /// 另一侧并关闭 writer。调用方取消返回 `operation cancelled`，供外层决定是否重试。
+    /// 独占 Connect 安装的 reader，同时运行请求读取、ping 与时钟跳变探测；任一分支结束前
+    /// 先释放全部子 future 避免持有 writer 锁造成死锁。传输异常时直接丢弃坏连接，避免向
+    /// 黑洞 TCP 写 close frame 阻塞重连；主动取消时发送有界 close frame。
     pub async fn run(
         self: &Arc<Self>,
         cancellation: &CancellationToken,
@@ -228,48 +274,75 @@ impl Client {
             .take()
             .ok_or_else(|| TunnelError::message("not connected"))?;
         let run_cancellation = cancellation.child_token();
-        let read = self.read_loop(run_cancellation.clone(), reader);
-        let ping = self.ping_loop(run_cancellation.clone());
-        let clock_jump = self.clock_jump_loop(run_cancellation.clone());
-        tokio::pin!(read, ping, clock_jump);
+        let _run_guard = RunCancellationGuard::install(self, run_cancellation.clone());
+        let result = {
+            let read = self.read_loop(run_cancellation.clone(), reader);
+            let ping = self.ping_loop(run_cancellation.clone());
+            let clock_jump = self.clock_jump_loop(run_cancellation.clone());
+            tokio::pin!(read, ping, clock_jump);
 
-        let result = tokio::select! {
-            () = cancellation.cancelled() => Err(TunnelError::message("operation cancelled")),
-            result = &mut read => result,
-            result = &mut ping => result,
-            result = &mut clock_jump => result,
+            let result = tokio::select! {
+                () = cancellation.cancelled() => Err(TunnelError::message("operation cancelled")),
+                result = &mut read => result,
+                result = &mut ping => result,
+                result = &mut clock_jump => result,
+            };
+            run_cancellation.cancel();
+            result
         };
-        run_cancellation.cancel();
-        self.close_connection().await;
+        drop(_run_guard);
+        if cancellation.is_cancelled() {
+            self.close_connection_with_timeout(GRACEFUL_CLOSE_TIMEOUT)
+                .await;
+        } else {
+            self.reset_connection().await;
+        }
         result
     }
 
     ///
-    /// Connect 自身使用 1–5 秒指数抖动退避重试；连接成功建立过之后，下一次断开从
-    /// 最小延迟重新开始。时钟跳变探测判定连接已失效时跳过退避立即重连。只有调用方取消或
-    /// 不可恢复的取消错误才退出该长期循环。
+    /// 持续建连并运行 Tunnel；检测到时钟跳变或恢复后读循环竞态断开时 0ms 立即重连，
+    /// 稳定连接意外断开时加短随机抖动重连，仅在短周期反复抖动时执行指数抖动退避。
+    /// 握手失败按快速退避并渐进放宽单次握手超时，直到调用方取消。
     pub async fn connect_and_run(
         self: &Arc<Self>,
         cancellation: &CancellationToken,
     ) -> Result<(), TunnelError> {
+        let mut disconnect_delay = self.initial_retry_delay;
         loop {
             self.connect_with_retries(cancellation).await?;
             let result = self.run(cancellation).await;
-            self.close_connection().await;
             if cancellation.is_cancelled() {
                 return Err(TunnelError::message("operation cancelled"));
             }
+            let plan = self.plan_reconnect_after_run();
+            let immediate = matches!(plan, ReconnectPlan::Immediate);
             if let Err(error) = result {
-                tracing::warn!("error" = ?(error.to_string()), "{}", "tunnel_run_failed");
+                tracing::warn!(
+                    "error" = ?(error.to_string()),
+                    "immediate_reconnect" = immediate,
+                    "{}",
+                    "tunnel_run_failed"
+                );
             }
-            if self
-                .skip_reconnect_backoff
-                .swap(false, std::sync::atomic::Ordering::SeqCst)
-            {
-                continue;
-            }
-
-            let wait = add_jitter(MIN_RETRY_DELAY);
+            let wait = match plan {
+                ReconnectPlan::Immediate => {
+                    disconnect_delay = self.initial_retry_delay;
+                    continue;
+                }
+                ReconnectPlan::HealthyJitter(jitter) => {
+                    disconnect_delay = self.initial_retry_delay;
+                    if jitter.is_zero() {
+                        continue;
+                    }
+                    jitter
+                }
+                ReconnectPlan::Backoff => {
+                    let wait = add_jitter(disconnect_delay);
+                    disconnect_delay = next_retry_delay(disconnect_delay);
+                    wait
+                }
+            };
             tokio::select! {
                 () = cancellation.cancelled() => return Err(TunnelError::message("operation cancelled")),
                 () = tokio::time::sleep(wait) => {}
@@ -291,27 +364,109 @@ impl Client {
         format!("{}{}", self.ws_url.trim_end_matches('/'), TUNNEL_PATH)
     }
 
-    /// 使用 1–5 秒退避持续握手，成功后返回。
+    /// 按渐进握手超时与快速指数退避持续建连，成功后返回。
     async fn connect_with_retries(
         &self,
         cancellation: &CancellationToken,
     ) -> Result<(), TunnelError> {
-        let mut delay = MIN_RETRY_DELAY;
+        let mut delay = self.initial_retry_delay;
+        let mut attempt = 1_u32;
         loop {
-            match self.connect(cancellation).await {
+            let attempt_timeout = self.connect_attempt_timeout(attempt);
+            match self
+                .connect_with_timeout(cancellation, attempt_timeout)
+                .await
+            {
                 Ok(()) => return Ok(()),
                 Err(error) if cancellation.is_cancelled() => return Err(error),
                 Err(error) => {
                     let wait = add_jitter(delay);
-                    tracing::warn!("error" = ?(error.to_string()), "retry_in" = ?(format_duration(wait)), "{}", "tunnel_connect_failed");
+                    tracing::warn!(
+                        "attempt" = attempt,
+                        "timeout_ms" = attempt_timeout.as_millis(),
+                        "error" = ?(error.to_string()),
+                        "retry_in" = ?(format_duration(wait)),
+                        "{}",
+                        "tunnel_connect_failed"
+                    );
                     tokio::select! {
                         () = cancellation.cancelled() => return Err(TunnelError::message("operation cancelled")),
                         () = tokio::time::sleep(wait) => {}
                     }
                     delay = next_retry_delay(delay);
+                    attempt = attempt.saturating_add(1);
                 }
             }
         }
+    }
+
+    /// 计算第 `attempt` 次握手的超时：首次使用快速超时，之后逐次翻倍并封顶于 `connect_timeout`。
+    fn connect_attempt_timeout(&self, attempt: u32) -> Duration {
+        let shift = attempt.saturating_sub(1).min(4);
+        let multiplier = 1_u32 << shift;
+        let candidate = self.initial_connect_timeout.saturating_mul(multiplier);
+        std::cmp::min(candidate, self.connect_timeout)
+    }
+
+    /// 决定本次连接断开后的重连等待策略：时钟跳变/偏斜或显式跳过标记 0ms 立即重连，
+    /// 稳定连接非跳变断开叠加小幅抖动避免服务端重启惊群，短周期抖动执行指数退避。
+    fn plan_reconnect_after_run(&self) -> ReconnectPlan {
+        let skip_requested = self
+            .skip_reconnect_backoff
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        let (previous_wall, previous_mono) = *self
+            .last_clock_sample
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now_wall = (self.wall_clock)();
+        let mono_elapsed = previous_mono.elapsed();
+        let clock_jumped = self.detected_clock_jump(previous_wall, now_wall, mono_elapsed);
+        if skip_requested || clock_jumped {
+            return ReconnectPlan::Immediate;
+        }
+        let ran_healthily = self
+            .connected_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .elapsed()
+            >= self.healthy_connection_threshold;
+        if ran_healthily {
+            return ReconnectPlan::HealthyJitter(uniform_jitter(self.healthy_reconnect_jitter));
+        }
+        ReconnectPlan::Backoff
+    }
+
+    /// 记录一次入站帧并唤醒正在等待探测结果的重连探测任务。
+    fn record_inbound_frame(&self) {
+        self.inbound_frames
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inbound_notify.notify_waiters();
+    }
+
+    /// 保存最近一次墙上时钟与单调时钟样本。
+    fn record_clock_sample(&self, wall: SystemTime, mono: Instant) {
+        *self
+            .last_clock_sample
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = (wall, mono);
+    }
+
+    /// 比较墙上时钟绝对跳变及墙上/单调时钟偏斜，判断是否经历过冻结或时间跳变。
+    fn detected_clock_jump(
+        &self,
+        previous_wall: SystemTime,
+        now_wall: SystemTime,
+        mono_elapsed: Duration,
+    ) -> bool {
+        if wall_clock_delta(previous_wall, now_wall) > self.clock_jump_threshold {
+            return true;
+        }
+        let skew = match now_wall.duration_since(previous_wall) {
+            Ok(elapsed) => elapsed.abs_diff(mono_elapsed),
+            Err(error) => error.duration().saturating_add(mono_elapsed),
+        };
+        let skew_threshold = self.clock_jump_threshold / 2;
+        !skew_threshold.is_zero() && skew > skew_threshold
     }
 
     /// 从主 WebSocket 读取、解码并分派 TunnelRequest。
@@ -327,16 +482,14 @@ impl Client {
     ) -> Result<(), TunnelError> {
         loop {
             let data = read_tunnel_data_message(&cancellation, &mut reader, READ_TIMEOUT, || {
-                self.inbound_frames
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.record_inbound_frame();
                 *self
                     .last_pong_time
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
             })
             .await?;
-            self.inbound_frames
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.record_inbound_frame();
 
             let request = match decode_tunnel_request(&data) {
                 Ok(request) => request,
@@ -602,61 +755,99 @@ impl Client {
         }
     }
 
-    /// 序列化 lowerCamel ProtoJSON 并写入主 Tunnel text frame。
+    /// 序列化 lowerCamel ProtoJSON 并写入主 Tunnel text frame；若当前运行循环被取消则立即中止并释放写锁。
     pub(super) async fn send_response(&self, response: TunnelResponse) -> Result<(), TunnelError> {
         let data = encode_protojson(&response)
             .map_err(|error| TunnelError::message(format!("serialize response: {error}")))?;
         let text = String::from_utf8(data)
             .map_err(|error| TunnelError::message(format!("serialize response: {error}")))?;
-        let mut writer = self.writer.lock().await;
+        let run_cancellation = self
+            .run_cancellation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mut writer = match &run_cancellation {
+            Some(token) => tokio::select! {
+                biased;
+                () = token.cancelled() => return Err(TunnelError::message("operation cancelled")),
+                guard = self.writer.lock() => guard,
+            },
+            None => self.writer.lock().await,
+        };
         let writer = writer
             .as_mut()
             .ok_or_else(|| TunnelError::message("not connected"))?;
-        tokio::time::timeout(WRITE_TIMEOUT, writer.send(Message::Text(text.into())))
-            .await
+        let write = tokio::time::timeout(WRITE_TIMEOUT, writer.send(Message::Text(text.into())));
+        let result = match &run_cancellation {
+            Some(token) => tokio::select! {
+                biased;
+                () = token.cancelled() => return Err(TunnelError::message("operation cancelled")),
+                result = write => result,
+            },
+            None => write.await,
+        };
+        result
             .map_err(|_| TunnelError::message("write tunnel response timed out"))?
             .map_err(|error| TunnelError::message(format!("write response: {error}")))
     }
 
-    /// 关闭主连接并忽略诊断性 close-frame 错误，供运行循环统一清理。
-    ///
-    /// 同时重置流控，唤醒仍在等待额度的发送方，并丢弃本地 WebSocket 写队列。
-    async fn close_connection(&self) {
+    /// 立即丢弃已损坏的主连接并重置流控与本地写队列，不向失效 TCP 发送 close frame。
+    async fn reset_connection(&self) {
         self.flow_control.begin_connection(false);
         self.local_ws_queues
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
-        let _ = self.close_web_socket().await;
+        self.drop_connection().await;
     }
 
-    /// 每 tick 比较墙上时钟；相邻两次差值超过阈值时探测连接是否仍然存活。
+    /// 在有界超时内发送正常 close frame 并清理连接状态，用于主动取消时的体面关闭。
+    async fn close_connection_with_timeout(&self, close_timeout: Duration) {
+        self.flow_control.begin_connection(false);
+        self.local_ws_queues
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        let _ = self.close_web_socket_with_timeout(close_timeout).await;
+    }
+
+    /// 每 tick 比较墙上时钟变化与墙上/单调时钟偏斜；超过阈值时探测连接是否仍然存活。
     ///
     /// 探测发出 ping 并要求在时限内收到任何入站帧；收不到则置位跳过退避并返回
-    /// 错误结束本次运行，收到则继续运行，避免把 Docker 冻结后仍存活的连接无谓断开。
+    /// 错误结束本次运行，收到则继续运行，避免把冻结后仍存活的连接无谓断开。
     async fn clock_jump_loop(&self, cancellation: CancellationToken) -> Result<(), TunnelError> {
         let mut interval = tokio::time::interval(self.clock_jump_tick);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await;
-        let mut previous = (self.wall_clock)();
+        let (mut previous_wall, mut previous_mono) = *self
+            .last_clock_sample
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
             tokio::select! {
                 () = cancellation.cancelled() => return Err(TunnelError::message("operation cancelled")),
                 _ = interval.tick() => {}
             }
-            let now = (self.wall_clock)();
-            let jumped = now
-                .duration_since(previous)
-                .is_ok_and(|elapsed| elapsed > CLOCK_JUMP_THRESHOLD);
-            if jumped {
-                tracing::info!("session_id" = ?(self.session_id.clone()), "{}", "tunnel_clock_jump_detected");
+            let now_wall = (self.wall_clock)();
+            let now_mono = Instant::now();
+            let mono_elapsed = now_mono.saturating_duration_since(previous_mono);
+            if self.detected_clock_jump(previous_wall, now_wall, mono_elapsed) {
+                tracing::info!(
+                    "session_id" = ?(self.session_id.clone()),
+                    "wall_delta_ms" = wall_clock_delta(previous_wall, now_wall).as_millis(),
+                    "mono_delta_ms" = mono_elapsed.as_millis(),
+                    "{}",
+                    "tunnel_clock_jump_detected"
+                );
                 self.probe_after_clock_jump(&cancellation).await?;
             }
-            previous = (self.wall_clock)();
+            previous_wall = (self.wall_clock)();
+            previous_mono = Instant::now();
+            self.record_clock_sample(previous_wall, previous_mono);
         }
     }
 
-    /// 时钟跳变后发 ping，并在时限内等待计数器变化（任何入站帧都算）。
+    /// 时钟跳变后发 ping，并在时限内通过事件通知等待任意入站帧。
     async fn probe_after_clock_jump(
         &self,
         cancellation: &CancellationToken,
@@ -675,14 +866,19 @@ impl Client {
                     .await
                     .map_err(|error| TunnelError::message(format!("write tunnel ping: {error}")))?;
             }
-            while self
-                .inbound_frames
-                .load(std::sync::atomic::Ordering::SeqCst)
-                == before
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            loop {
+                let notified = self.inbound_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self
+                    .inbound_frames
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    != before
+                {
+                    return Ok::<(), TunnelError>(());
+                }
+                notified.await;
             }
-            Ok::<(), TunnelError>(())
         };
         let result = tokio::select! {
             () = cancellation.cancelled() => return Err(TunnelError::message("operation cancelled")),
@@ -705,6 +901,14 @@ impl Client {
 
     /// 发送正常 close frame 后丢弃主连接读写半部。
     async fn close_web_socket(&self) -> Result<(), TunnelError> {
+        self.close_web_socket_with_timeout(WRITE_TIMEOUT).await
+    }
+
+    /// 在指定超时内发送正常 close frame 并丢弃主连接读写半部。
+    async fn close_web_socket_with_timeout(
+        &self,
+        close_timeout: Duration,
+    ) -> Result<(), TunnelError> {
         let writer = self.writer.lock().await.take();
         self.reader.lock().await.take();
         let Some(mut writer) = writer else {
@@ -714,7 +918,7 @@ impl Client {
             code: CloseCode::Normal,
             reason: String::new().into(),
         };
-        tokio::time::timeout(WRITE_TIMEOUT, writer.send(Message::Close(Some(close))))
+        tokio::time::timeout(close_timeout, writer.send(Message::Close(Some(close))))
             .await
             .map_err(|_| TunnelError::message("close tunnel websocket timed out"))?
             .map_err(|error| TunnelError::message(format!("close tunnel websocket: {error}")))
@@ -858,6 +1062,66 @@ impl Drop for FlowStreamGuard<'_> {
     }
 }
 
+/// 单次运行循环结束后的重连等待策略。
+enum ReconnectPlan {
+    /// 时钟跳变或显式跳过退避，0ms 立即发起重连。
+    Immediate,
+    /// 稳定连接常规断开，等待小幅随机抖动以分散惊群。
+    HealthyJitter(Duration),
+    /// 短周期反复抖动，按指数退避等待。
+    Backoff,
+}
+
+/// 维护运行循环取消令牌的生命周期，确保退出或提前 drop 时总是取消并清理令牌。
+struct RunCancellationGuard<'client> {
+    client: &'client Client,
+    token: CancellationToken,
+}
+
+impl<'client> RunCancellationGuard<'client> {
+    /// 安装本次运行循环的取消令牌，并返回负责清理的守卫。
+    fn install(client: &'client Client, token: CancellationToken) -> Self {
+        *client
+            .run_cancellation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(token.clone());
+        Self { client, token }
+    }
+}
+
+impl Drop for RunCancellationGuard<'_> {
+    /// 退出运行循环时取消令牌并移除引用，防止残留写入任务继续持锁。
+    fn drop(&mut self) {
+        self.token.cancel();
+        let mut slot = self
+            .client
+            .run_cancellation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = None;
+    }
+}
+
+/// 返回 `[0, max)` 区间内的均匀随机抖动；`max` 为零时返回零。
+fn uniform_jitter(max: Duration) -> Duration {
+    if max.is_zero() {
+        return Duration::ZERO;
+    }
+    let upper = u64::try_from(max.as_nanos()).unwrap_or(u64::MAX);
+    if upper <= 1 {
+        return Duration::ZERO;
+    }
+    Duration::from_nanos(rand::rng().random_range(0..upper))
+}
+
+/// 计算两个墙上时钟时刻的绝对差值，兼容向后回拨。
+fn wall_clock_delta(previous: SystemTime, now: SystemTime) -> Duration {
+    match now.duration_since(previous) {
+        Ok(elapsed) => elapsed,
+        Err(error) => error.duration(),
+    }
+}
+
 /// 计算下一次握手重试的基础延迟：翻倍并以 5 秒封顶，抖动由调用方叠加。
 pub(super) fn next_retry_delay(delay: Duration) -> Duration {
     std::cmp::min(delay.saturating_mul(2), MAX_RETRY_DELAY)
@@ -916,11 +1180,12 @@ async fn connect_websocket_with_proxy_and_websocket_config(
 
     match proxy {
         None => {
-            tokio_tungstenite::connect_async_with_config(ws_request, Some(websocket_config), false)
+            tokio_tungstenite::connect_async_with_config(ws_request, Some(websocket_config), true)
                 .await
         }
         Some(proxy) => {
             let tcp_stream = connect_via_proxy(&proxy, &target_url).await?;
+            let _ = tcp_stream.set_nodelay(true);
             tokio_tungstenite::client_async_tls_with_config(
                 ws_request,
                 tcp_stream,
