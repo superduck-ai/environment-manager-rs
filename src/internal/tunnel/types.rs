@@ -100,6 +100,8 @@ pub struct Client {
     pub(crate) action_registry: Option<Arc<Registry>>,
     /// 所有响应和 ping 共用一个异步写锁，保留 WebSocket 单写者要求。
     pub(crate) writer: tokio::sync::Mutex<Option<LocalWebSocketSink>>,
+    /// 当前运行循环的取消令牌，便于后台响应写入在连接失效时立即中止并释放写锁。
+    pub(crate) run_cancellation: Mutex<Option<CancellationToken>>,
     /// Connect 安装、Run 独占取走的读半部；同一连接不能并发运行两个 read loop。
     pub(crate) reader: tokio::sync::Mutex<Option<LocalWebSocketStream>>,
     /// 收到 pong 的最近单调时刻，用于 90 秒存活门禁。
@@ -110,15 +112,35 @@ pub struct Client {
     pub(crate) local_ws_queues: Mutex<BTreeMap<String, super::local_ws::LocalWsQueue>>,
     /// 收到的入站帧计数（数据帧与 pong），供时钟跳变探测判断连接是否仍然存活。
     pub(crate) inbound_frames: std::sync::atomic::AtomicU64,
+    /// 入站帧到达通知，避免时钟跳变探测轮询等待。
+    pub(crate) inbound_notify: tokio::sync::Notify,
     /// 时钟跳变探测失败后置位，使下一次重连跳过退避；读取即清。
     pub(crate) skip_reconnect_backoff: std::sync::atomic::AtomicBool,
     /// 墙上时钟来源；测试注入以模拟进程冻结后的时间跳变。
     pub(crate) wall_clock: Arc<dyn Fn() -> std::time::SystemTime + Send + Sync>,
+    /// 最近一次记录的墙上时钟与单调时钟样本，用于捕获读循环先于时钟探测失败的冻结场景。
+    pub(crate) last_clock_sample: Mutex<(std::time::SystemTime, std::time::Instant)>,
+    /// 当前连接建立时的单调时刻，用于区分稳定连接断开与短周期抖动。
+    pub(crate) connected_at: Mutex<std::time::Instant>,
     /// 时钟跳变探测的 tick 间隔。
     pub(crate) clock_jump_tick: std::time::Duration,
-    /// 判定时间跳变后等待任意入站帧的时限。
+    /// 判定发生时钟跳变的墙上时钟变化阈值；单调/墙上偏斜阈值取其一半。
+    pub(crate) clock_jump_threshold: std::time::Duration,
+    /// 确认墙上/单调时钟偏斜后等待任意入站帧的时限。
     pub(crate) clock_jump_probe_timeout: std::time::Duration,
-    /// 流控模式下单次写入的超时；未协商流控时用 `WEBSOCKET_WRITE_TIMEOUT`。
+    /// 仅 tick 迟到而两个时钟无偏斜时等待任意入站帧的时限。
+    pub(crate) clock_stall_probe_timeout: std::time::Duration,
+    /// 首次握手重试使用的快速超时上限；后续重试按指数放宽至 `connect_timeout`。
+    pub(crate) initial_connect_timeout: std::time::Duration,
+    /// 单次 WebSocket 握手的最大超时上限。
+    pub(crate) connect_timeout: std::time::Duration,
+    /// 重连退避起点。
+    pub(crate) initial_retry_delay: std::time::Duration,
+    /// 连接存活达到该时长后断开允许跳过指数退避并叠加小幅抖动重连，避免服务端滚动发布时惊群。
+    pub(crate) healthy_connection_threshold: std::time::Duration,
+    /// 健康连接非时钟跳变断开后重连的均匀随机抖动上限。
+    pub(crate) healthy_reconnect_jitter: std::time::Duration,
+    /// 流控模式下单次写入的超时；未协商流控时用 `WRITE_TIMEOUT`。
     pub(crate) flow_controlled_write_timeout: std::time::Duration,
 }
 

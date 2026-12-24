@@ -1,8 +1,8 @@
 //! 每流流控、本地 WebSocket 写队列、重连退避与时钟跳变探测测试。
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::Router;
 use axum::body::Body;
@@ -10,13 +10,15 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
 use axum::routing::{any, get};
 use futures_util::StreamExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_util::sync::CancellationToken;
 
-use super::client::next_retry_delay;
+use super::client::{ClockJump, next_retry_delay};
 use super::flow::{
     FLOW_CONTROL_FRAME_OVERHEAD, FLOW_CONTROL_WINDOW, FlowControl, frame_cost,
     response_enables_flow_control,
@@ -453,6 +455,334 @@ async fn test_clock_jump_with_live_connection_keeps_running() {
     cancellation.cancel();
     let _ = run.await;
     reader.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_subsecond_wall_vs_mono_skew_triggers_clock_jump_probe() {
+    let offset_ms = Arc::new(AtomicU64::new(0));
+    let option: ClientOption = {
+        let offset_ms = Arc::clone(&offset_ms);
+        Box::new(move |client: &mut Client| {
+            let offset_ms = Arc::clone(&offset_ms);
+            client.wall_clock = Arc::new(move || {
+                SystemTime::now() + Duration::from_millis(offset_ms.load(Ordering::SeqCst))
+            });
+            client.clock_jump_tick = Duration::from_millis(50);
+            client.clock_jump_threshold = Duration::from_secs(1);
+            client.clock_jump_probe_timeout = Duration::from_millis(250);
+        })
+    };
+    let (client, _silent_socket, _headers, server) = connected_client(true, vec![option]).await;
+    let (_cancellation, run) = run_client(&client);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    offset_ms.store(700, Ordering::SeqCst);
+    let result = timeout(Duration::from_secs(2), run).await.unwrap().unwrap();
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("lost after clock jump"), "{error}");
+    assert!(client.skip_reconnect_backoff.load(Ordering::SeqCst));
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_connect_and_run_reconnects_immediately_when_read_fails_before_clock_tick() {
+    let (port, _header_rx, mut socket_rx, server) = start_tunnel_server(true).await;
+    let offset_secs = Arc::new(AtomicU64::new(0));
+    let option: ClientOption = {
+        let offset_secs = Arc::clone(&offset_secs);
+        Box::new(move |client: &mut Client| {
+            let offset_secs = Arc::clone(&offset_secs);
+            client.wall_clock = Arc::new(move || {
+                SystemTime::now() + Duration::from_secs(offset_secs.load(Ordering::SeqCst))
+            });
+            client.clock_jump_tick = Duration::from_secs(60);
+            client.initial_retry_delay = Duration::from_secs(2);
+            client.healthy_connection_threshold = Duration::from_secs(60);
+        })
+    };
+    let client = new_client(
+        "session-race",
+        format!("ws://127.0.0.1:{port}"),
+        "",
+        vec![option],
+    )
+    .unwrap();
+    let cancellation = CancellationToken::new();
+    let runner = Arc::clone(&client);
+    let runner_token = cancellation.clone();
+    let task = tokio::spawn(async move { runner.connect_and_run(&runner_token).await });
+
+    let first_socket = timeout(Duration::from_secs(2), socket_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while client.writer.lock().await.is_none() || client.reader.lock().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("client did not enter run loop");
+    offset_secs.store(60, Ordering::SeqCst);
+    let dropped_at = Instant::now();
+    drop(first_socket);
+
+    let _second_socket = timeout(Duration::from_secs(1), socket_rx.recv())
+        .await
+        .expect("read_loop disconnect after clock jump must reconnect immediately")
+        .unwrap();
+    assert!(
+        dropped_at.elapsed() < Duration::from_millis(500),
+        "reconnected too slowly: {:?}",
+        dropped_at.elapsed()
+    );
+    cancellation.cancel();
+    let _ = timeout(Duration::from_secs(2), task).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_connect_and_run_skips_backoff_for_healthy_drop_and_backs_off_on_flapping() {
+    let (port, _header_rx, mut socket_rx, server) = start_tunnel_server(true).await;
+    let option: ClientOption = Box::new(|client: &mut Client| {
+        client.clock_jump_tick = Duration::from_secs(60);
+        client.healthy_connection_threshold = Duration::from_millis(180);
+        client.healthy_reconnect_jitter = Duration::from_millis(50);
+        client.initial_retry_delay = Duration::from_millis(220);
+    });
+    let client = new_client(
+        "session-flap",
+        format!("ws://127.0.0.1:{port}"),
+        "",
+        vec![option],
+    )
+    .unwrap();
+    let cancellation = CancellationToken::new();
+    let runner = Arc::clone(&client);
+    let runner_token = cancellation.clone();
+    let task = tokio::spawn(async move { runner.connect_and_run(&runner_token).await });
+
+    let first = timeout(Duration::from_secs(2), socket_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let first_drop = Instant::now();
+    drop(first);
+
+    let second = timeout(Duration::from_secs(1), socket_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        first_drop.elapsed() < Duration::from_millis(180),
+        "healthy disconnect should reconnect immediately, took {:?}",
+        first_drop.elapsed()
+    );
+
+    let second_drop = Instant::now();
+    drop(second);
+    let _third = timeout(Duration::from_secs(2), socket_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        second_drop.elapsed() >= Duration::from_millis(180),
+        "flapping disconnect must back off, took {:?}",
+        second_drop.elapsed()
+    );
+
+    cancellation.cancel();
+    let _ = timeout(Duration::from_secs(2), task).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_connect_with_retries_uses_progressive_timeout_and_fast_backoff() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let server_attempts = Arc::clone(&attempts);
+    let server = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let attempt = server_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt == 1 {
+                held.push(stream);
+                continue;
+            }
+            let mut request = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                if stream.read_exact(&mut byte).await.is_err() {
+                    break;
+                }
+                request.push(byte[0]);
+            }
+            let request = String::from_utf8_lossy(&request);
+            let key = request
+                .lines()
+                .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+                .expect("missing websocket key");
+            let accept = derive_accept_key(key.as_bytes());
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            held.push(stream);
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let option: ClientOption = Box::new(|client: &mut Client| {
+        client.initial_connect_timeout = Duration::from_millis(180);
+        client.connect_timeout = Duration::from_secs(5);
+        client.initial_retry_delay = Duration::from_millis(50);
+    });
+    let client = new_client(
+        "session-progressive",
+        format!("ws://127.0.0.1:{port}"),
+        "",
+        vec![option],
+    )
+    .unwrap();
+    let started = Instant::now();
+    let cancellation = CancellationToken::new();
+    let runner = Arc::clone(&client);
+    let runner_token = cancellation.clone();
+    let task = tokio::spawn(async move { runner.connect_and_run(&runner_token).await });
+
+    timeout(Duration::from_secs(2), async {
+        while attempts.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("second connect attempt did not arrive promptly");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "first stalled handshake should fail at initial_connect_timeout, took {:?}",
+        started.elapsed()
+    );
+    cancellation.cancel();
+    let _ = timeout(Duration::from_secs(2), task).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_run_error_cleanup_drops_connection_without_sending_close_frame() {
+    let offset = Arc::new(AtomicU64::new(0));
+    let (client, mut silent_socket, _headers, server) =
+        connected_client(true, vec![jumping_clock(Arc::clone(&offset))]).await;
+    let (_cancellation, run) = run_client(&client);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    offset.store(60, Ordering::SeqCst);
+    let started = Instant::now();
+    let result = timeout(Duration::from_secs(2), run).await.unwrap().unwrap();
+    assert!(result.is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "error cleanup stalled: {:?}",
+        started.elapsed()
+    );
+    let mut saw_close_frame = false;
+    while let Ok(Some(Ok(message))) =
+        timeout(Duration::from_millis(150), silent_socket.next()).await
+    {
+        if matches!(message, Message::Close(_)) {
+            saw_close_frame = true;
+            break;
+        }
+    }
+    assert!(
+        !saw_close_frame,
+        "broken tunnel error path must drop socket instead of sending a blocking close frame"
+    );
+    server.abort();
+}
+
+/// 对端不读且发送缓冲已满时断连：等待本地响应的请求会在取消后回写错误，不得拖住清理。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_run_error_cleanup_is_not_blocked_by_cancelled_handlers() {
+    for _ in 0..3 {
+        let offset = Arc::new(AtomicU64::new(0));
+        let (big_port, big_server) = streaming_target(64 * 1024 * 1024).await;
+        let (idle_port, idle_server) = start_server(Router::new().route(
+            "/idle",
+            get(|| async { std::future::pending::<StatusCode>().await }),
+        ))
+        .await;
+        let (client, mut socket, _headers, server) =
+            connected_client(false, vec![jumping_clock(Arc::clone(&offset))]).await;
+        let (_cancellation, run) = run_client(&client);
+        for index in 0..64 {
+            let request = http_request(&format!("idle-{index}"), idle_port, "/idle");
+            send_request(&mut socket, request).await;
+        }
+        for index in 0..4 {
+            let request = http_request(&format!("big-{index}"), big_port, "/big");
+            send_request(&mut socket, request).await;
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        offset.store(60, Ordering::SeqCst);
+        timeout(Duration::from_secs(3), run)
+            .await
+            .expect("cancelled handlers must not hold the writer during cleanup")
+            .unwrap()
+            .unwrap_err();
+        for task in [big_server, idle_server, server] {
+            task.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_clock_jump_kind_distinguishes_skew_from_scheduling_stall() {
+    let client = new_client("session-kind", "ws://127.0.0.1:1", "", Vec::new()).unwrap();
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+    let detect = |wall_ms: u64, mono_ms: u64| {
+        client.detected_clock_jump(
+            start,
+            start + Duration::from_millis(wall_ms),
+            Duration::from_millis(mono_ms),
+        )
+    };
+    assert_eq!(detect(200, 200), None);
+    assert_eq!(detect(900, 200), Some(ClockJump::Skew));
+    assert_eq!(detect(60_000, 200), Some(ClockJump::Skew));
+    assert_eq!(detect(1_500, 1_500), Some(ClockJump::Stall));
+    assert!(client.clock_stall_probe_timeout > client.clock_jump_probe_timeout);
+}
+
+#[tokio::test]
+async fn test_send_response_aborts_immediately_when_run_cancels_writer_wait() {
+    let (client, _socket, _headers, server) = connected_client(true, Vec::new()).await;
+    let run_token = CancellationToken::new();
+    *client.run_cancellation.lock().unwrap() = Some(run_token.clone());
+    let held_writer = client.writer.lock().await;
+    let sender_client = Arc::clone(&client);
+    let send_task = tokio::spawn(async move {
+        sender_client
+            .send_response(TunnelResponse { payload: None })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !send_task.is_finished(),
+        "send_response should wait while writer is locked"
+    );
+    let started = Instant::now();
+    run_token.cancel();
+    let error = timeout(Duration::from_secs(1), send_task)
+        .await
+        .expect("send_response must abort immediately when run_cancellation fires")
+        .unwrap()
+        .expect_err("cancelled send_response must return error");
+    assert_eq!(error.to_string(), "operation cancelled");
+    assert!(started.elapsed() < Duration::from_millis(200));
+    drop(held_writer);
+    *client.run_cancellation.lock().unwrap() = None;
     server.abort();
 }
 
