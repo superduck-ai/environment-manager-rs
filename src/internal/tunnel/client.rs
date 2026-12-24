@@ -63,7 +63,7 @@ const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// 连接持续健康运行达到该时长后，首次断开跳过指数退避。
 const HEALTHY_CONNECTION_THRESHOLD: Duration = Duration::from_secs(5);
 /// 健康连接在非时钟跳变场景断开时叠加的随机重连抖动上限，防止服务端滚动发布惊群。
-const HEALTHY_RECONNECT_JITTER: Duration = Duration::from_millis(500);
+const HEALTHY_RECONNECT_JITTER: Duration = Duration::from_secs(1);
 /// 流控模式下单次写入的超时；未协商流控时用 `WRITE_TIMEOUT`。
 /// 写入已不在读循环中，与网关写调用方的 30 秒对称。
 const FLOW_CONTROLLED_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -71,8 +71,11 @@ const FLOW_CONTROLLED_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOCK_JUMP_TICK: Duration = Duration::from_millis(200);
 /// 相邻 tick 的墙上时钟差超过该值视为时钟跳变（可能是进程冻结、NTP 校时等）。
 const CLOCK_JUMP_THRESHOLD: Duration = Duration::from_secs(1);
-/// 检测到时钟跳变后等待任意入站帧的时限。
+/// 墙上与单调时钟偏斜（确认经历过暂停恢复或校时）后等待任意入站帧的时限。
 const CLOCK_JUMP_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// 两个时钟同步前进、仅 tick 迟到时等待任意入站帧的时限；这也可能只是 CPU 争抢或
+/// 写入背压，因此放宽，避免误断健康连接。
+const CLOCK_STALL_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// 代理 CONNECT 响应 header 的最大尺寸，防止错误代理无界占用内存。
 const MAX_PROXY_RESPONSE_HEADER: usize = 64 * 1024;
 /// `httparse` 需要调用方提供 header 槽位；代理握手不使用这些字段，只需设置合理上限。
@@ -152,6 +155,7 @@ pub fn new_client(
         clock_jump_tick: CLOCK_JUMP_TICK,
         clock_jump_threshold: CLOCK_JUMP_THRESHOLD,
         clock_jump_probe_timeout: CLOCK_JUMP_PROBE_TIMEOUT,
+        clock_stall_probe_timeout: CLOCK_STALL_PROBE_TIMEOUT,
         initial_connect_timeout: INITIAL_CONNECT_TIMEOUT,
         connect_timeout: CONNECT_TIMEOUT,
         initial_retry_delay: INITIAL_RETRY_DELAY,
@@ -274,6 +278,8 @@ impl Client {
             .take()
             .ok_or_else(|| TunnelError::message("not connected"))?;
         let run_cancellation = cancellation.child_token();
+        // 守卫必须存活到连接清理结束：被取消的 handler 还会回写错误响应，若此时令牌已移除，
+        // 它们会抢到写锁并向黑洞连接写满 WRITE_TIMEOUT，拖住下方清理。
         let _run_guard = RunCancellationGuard::install(self, run_cancellation.clone());
         let result = {
             let read = self.read_loop(run_cancellation.clone(), reader);
@@ -290,7 +296,6 @@ impl Client {
             run_cancellation.cancel();
             result
         };
-        drop(_run_guard);
         if cancellation.is_cancelled() {
             self.close_connection_with_timeout(GRACEFUL_CLOSE_TIMEOUT)
                 .await;
@@ -420,7 +425,9 @@ impl Client {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now_wall = (self.wall_clock)();
         let mono_elapsed = previous_mono.elapsed();
-        let clock_jumped = self.detected_clock_jump(previous_wall, now_wall, mono_elapsed);
+        let clock_jumped = self
+            .detected_clock_jump(previous_wall, now_wall, mono_elapsed)
+            .is_some();
         if skip_requested || clock_jumped {
             return ReconnectPlan::Immediate;
         }
@@ -451,22 +458,25 @@ impl Client {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = (wall, mono);
     }
 
-    /// 比较墙上时钟绝对跳变及墙上/单调时钟偏斜，判断是否经历过冻结或时间跳变。
-    fn detected_clock_jump(
+    /// 比较墙上/单调时钟偏斜及墙上时钟绝对跳变，判断是否经历过冻结或时间跳变。
+    ///
+    /// 偏斜优先于停顿：只有偏斜能确认虚拟机暂停恢复或校时，停顿还可能来自调度延迟。
+    pub(super) fn detected_clock_jump(
         &self,
         previous_wall: SystemTime,
         now_wall: SystemTime,
         mono_elapsed: Duration,
-    ) -> bool {
-        if wall_clock_delta(previous_wall, now_wall) > self.clock_jump_threshold {
-            return true;
-        }
+    ) -> Option<ClockJump> {
         let skew = match now_wall.duration_since(previous_wall) {
             Ok(elapsed) => elapsed.abs_diff(mono_elapsed),
             Err(error) => error.duration().saturating_add(mono_elapsed),
         };
         let skew_threshold = self.clock_jump_threshold / 2;
-        !skew_threshold.is_zero() && skew > skew_threshold
+        if !skew_threshold.is_zero() && skew > skew_threshold {
+            return Some(ClockJump::Skew);
+        }
+        (wall_clock_delta(previous_wall, now_wall) > self.clock_jump_threshold)
+            .then_some(ClockJump::Stall)
     }
 
     /// 从主 WebSocket 读取、解码并分派 TunnelRequest。
@@ -831,15 +841,21 @@ impl Client {
             let now_wall = (self.wall_clock)();
             let now_mono = Instant::now();
             let mono_elapsed = now_mono.saturating_duration_since(previous_mono);
-            if self.detected_clock_jump(previous_wall, now_wall, mono_elapsed) {
+            if let Some(jump) = self.detected_clock_jump(previous_wall, now_wall, mono_elapsed) {
                 tracing::info!(
                     "session_id" = ?(self.session_id.clone()),
                     "wall_delta_ms" = wall_clock_delta(previous_wall, now_wall).as_millis(),
                     "mono_delta_ms" = mono_elapsed.as_millis(),
+                    "jump" = ?(jump),
                     "{}",
                     "tunnel_clock_jump_detected"
                 );
-                self.probe_after_clock_jump(&cancellation).await?;
+                let probe_timeout = match jump {
+                    ClockJump::Skew => self.clock_jump_probe_timeout,
+                    ClockJump::Stall => self.clock_stall_probe_timeout,
+                };
+                self.probe_after_clock_jump(&cancellation, probe_timeout)
+                    .await?;
             }
             previous_wall = (self.wall_clock)();
             previous_mono = Instant::now();
@@ -851,6 +867,7 @@ impl Client {
     async fn probe_after_clock_jump(
         &self,
         cancellation: &CancellationToken,
+        probe_timeout: Duration,
     ) -> Result<(), TunnelError> {
         let before = self
             .inbound_frames
@@ -882,7 +899,7 @@ impl Client {
         };
         let result = tokio::select! {
             () = cancellation.cancelled() => return Err(TunnelError::message("operation cancelled")),
-            result = tokio::time::timeout(self.clock_jump_probe_timeout, probe) => result,
+            result = tokio::time::timeout(probe_timeout, probe) => result,
         };
         let reason = match result {
             Ok(Ok(())) => {
@@ -1060,6 +1077,15 @@ impl Drop for FlowStreamGuard<'_> {
     fn drop(&mut self) {
         self.client.flow_control.close(&self.stream_id);
     }
+}
+
+/// 时钟异常的种类，决定探活等待的宽松程度。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClockJump {
+    /// 墙上时钟与单调时钟偏斜：虚拟机暂停恢复或校时。
+    Skew,
+    /// 两个时钟同步前进但 tick 迟到：进程冻结或调度延迟。
+    Stall,
 }
 
 /// 单次运行循环结束后的重连等待策略。

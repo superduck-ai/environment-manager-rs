@@ -126,8 +126,10 @@ pub struct Client {
     pub(crate) clock_jump_tick: std::time::Duration,
     /// 判定发生时钟跳变的墙上时钟变化阈值；单调/墙上偏斜阈值取其一半。
     pub(crate) clock_jump_threshold: std::time::Duration,
-    /// 判定时间跳变后等待任意入站帧的时限。
+    /// 确认墙上/单调时钟偏斜后等待任意入站帧的时限。
     pub(crate) clock_jump_probe_timeout: std::time::Duration,
+    /// 仅 tick 迟到而两个时钟无偏斜时等待任意入站帧的时限。
+    pub(crate) clock_stall_probe_timeout: std::time::Duration,
     /// 首次握手重试使用的快速超时上限；后续重试按指数放宽至 `connect_timeout`。
     pub(crate) initial_connect_timeout: std::time::Duration,
     /// 单次 WebSocket 握手的最大超时上限。

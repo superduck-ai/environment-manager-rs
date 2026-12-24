@@ -18,7 +18,7 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_util::sync::CancellationToken;
 
-use super::client::next_retry_delay;
+use super::client::{ClockJump, next_retry_delay};
 use super::flow::{
     FLOW_CONTROL_FRAME_OVERHEAD, FLOW_CONTROL_WINDOW, FlowControl, frame_cost,
     response_enables_flow_control,
@@ -700,6 +700,59 @@ async fn test_run_error_cleanup_drops_connection_without_sending_close_frame() {
         "broken tunnel error path must drop socket instead of sending a blocking close frame"
     );
     server.abort();
+}
+
+/// 对端不读且发送缓冲已满时断连：等待本地响应的请求会在取消后回写错误，不得拖住清理。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_run_error_cleanup_is_not_blocked_by_cancelled_handlers() {
+    for _ in 0..3 {
+        let offset = Arc::new(AtomicU64::new(0));
+        let (big_port, big_server) = streaming_target(64 * 1024 * 1024).await;
+        let (idle_port, idle_server) = start_server(Router::new().route(
+            "/idle",
+            get(|| async { std::future::pending::<StatusCode>().await }),
+        ))
+        .await;
+        let (client, mut socket, _headers, server) =
+            connected_client(false, vec![jumping_clock(Arc::clone(&offset))]).await;
+        let (_cancellation, run) = run_client(&client);
+        for index in 0..64 {
+            let request = http_request(&format!("idle-{index}"), idle_port, "/idle");
+            send_request(&mut socket, request).await;
+        }
+        for index in 0..4 {
+            let request = http_request(&format!("big-{index}"), big_port, "/big");
+            send_request(&mut socket, request).await;
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        offset.store(60, Ordering::SeqCst);
+        timeout(Duration::from_secs(3), run)
+            .await
+            .expect("cancelled handlers must not hold the writer during cleanup")
+            .unwrap()
+            .unwrap_err();
+        for task in [big_server, idle_server, server] {
+            task.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_clock_jump_kind_distinguishes_skew_from_scheduling_stall() {
+    let client = new_client("session-kind", "ws://127.0.0.1:1", "", Vec::new()).unwrap();
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+    let detect = |wall_ms: u64, mono_ms: u64| {
+        client.detected_clock_jump(
+            start,
+            start + Duration::from_millis(wall_ms),
+            Duration::from_millis(mono_ms),
+        )
+    };
+    assert_eq!(detect(200, 200), None);
+    assert_eq!(detect(900, 200), Some(ClockJump::Skew));
+    assert_eq!(detect(60_000, 200), Some(ClockJump::Skew));
+    assert_eq!(detect(1_500, 1_500), Some(ClockJump::Stall));
+    assert!(client.clock_stall_probe_timeout > client.clock_jump_probe_timeout);
 }
 
 #[tokio::test]
